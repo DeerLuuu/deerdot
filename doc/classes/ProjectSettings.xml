@@ -300,7 +300,7 @@
 		<member name="animation/warnings/check_invalid_track_paths" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], [AnimationMixer] prints the warning of no matching object of the track path in the scene.
 		</member>
-		<member name="application/boot_splash/bg_color" type="Color" setter="" getter="" default="Color(0.14, 0.14, 0.14, 1)">
+		<member name="application/boot_splash/bg_color" type="Color" setter="" getter="" default="Color(1, 0.95686275, 0.8666667, 1)">
 			Background color for the boot splash.
 		</member>
 		<member name="application/boot_splash/image" type="String" setter="" getter="" default="&quot;&quot;">
@@ -621,6 +621,9 @@
 		<member name="debug/gdscript/warnings/native_method_override" type="int" setter="" getter="" default="2">
 			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when a method in the script overrides a native method, because it may not behave as expected.
 		</member>
+		<member name="debug/gdscript/warnings/nullable_dereference" type="int" setter="" getter="" default="1">
+			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when a member of an explicitly nullable value (a value whose type is written with a trailing [code]?[/code]) is accessed. The warning is based on the declared type and is not flow-sensitive: an [code]if x != null:[/code] check does not remove it; use the safe navigation operator [code]?.[/code] or [code]??[/code] instead.
+		</member>
 		<member name="debug/gdscript/warnings/onready_with_cast" type="int" setter="" getter="" default="1">
 			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when an [code]@onready[/code] initializer uses a cast on a [code]$GetNodeLiteral[/code], because it may unexpectedly assign [code]null[/code].
 		</member>
@@ -629,6 +632,9 @@
 		</member>
 		<member name="debug/gdscript/warnings/redundant_await" type="int" setter="" getter="" default="1">
 			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when a function that is not a coroutine is called with await.
+		</member>
+		<member name="debug/gdscript/warnings/redundant_null_coalescing" type="int" setter="" getter="" default="0">
+			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when one side of [code]??[/code] is the [code]null[/code] literal, which makes the operator redundant.
 		</member>
 		<member name="debug/gdscript/warnings/redundant_static_unload" type="int" setter="" getter="" default="1">
 			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when the [code]@static_unload[/code] annotation is used in a script without any static variables.
@@ -665,6 +671,12 @@
 		</member>
 		<member name="debug/gdscript/warnings/unassigned_variable_op_assign" type="int" setter="" getter="" default="1">
 			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when assigning a variable using an assignment operator like [code]+=[/code] if the variable wasn't previously assigned.
+		</member>
+		<member name="debug/gdscript/warnings/unnecessary_null_coalescing" type="int" setter="" getter="" default="1">
+			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when the left operand of [code]??[/code] cannot be [code]null[/code], which makes the right operand dead code.
+		</member>
+		<member name="debug/gdscript/warnings/unnecessary_safe_navigation" type="int" setter="" getter="" default="1">
+			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when the safe navigation operator [code]?.[/code] is used on a value that cannot be [code]null[/code].
 		</member>
 		<member name="debug/gdscript/warnings/unreachable_code" type="int" setter="" getter="" default="1">
 			When set to [b]Warn[/b] or [b]Error[/b], produces a warning or an error respectively when unreachable code is detected (such as after a [code]return[/code] statement that will always be executed).

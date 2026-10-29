@@ -34,6 +34,8 @@
 #include "gdscript_tokenizer_buffer.h"
 
 #include "core/config/project_settings.h"
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
 #include "core/io/resource_loader.h"
 #include "core/math/math_defs.h"
 #include "core/object/class_db.h"
@@ -154,6 +156,11 @@ GDScriptParser::GDScriptParser() {
 		register_annotation(MethodInfo("@abstract"), AnnotationInfo::SCRIPT | AnnotationInfo::CLASS | AnnotationInfo::FUNCTION, &GDScriptParser::abstract_annotation);
 		// Onready annotation.
 		register_annotation(MethodInfo("@onready"), AnnotationInfo::VARIABLE, &GDScriptParser::onready_annotation);
+		// Observable annotation.
+		// The semantics live in the analyzer (see GDScriptAnalyzer::inject_observable_members());
+		// registering it here makes it a built-in annotation, so it is completed, documented,
+		// resolved with argument hints, and cannot be shadowed by a custom annotation.
+		register_annotation(MethodInfo("@observable", PropertyInfo(Variant::STRING, "signal")), AnnotationInfo::VARIABLE, &GDScriptParser::observable_annotation, varray(""));
 		// Export annotations.
 		register_annotation(MethodInfo("@export"), AnnotationInfo::VARIABLE, &GDScriptParser::export_annotations<PROPERTY_HINT_NONE, Variant::NIL>);
 		register_annotation(MethodInfo("@export_enum", PropertyInfo(Variant::STRING, "names")), AnnotationInfo::VARIABLE, &GDScriptParser::export_annotations<PROPERTY_HINT_ENUM, Variant::NIL>, varray(), true);
@@ -1025,6 +1032,218 @@ const HashMap<String, Ref<GDScriptParserRef>> &GDScriptParser::get_depended_pars
 	return depended_parsers;
 }
 
+void GDScriptParser::keep_depended_parser(const String &p_path, const Ref<GDScriptParserRef> &p_ref) {
+	if (p_ref.is_valid()) {
+		depended_parsers[p_path] = p_ref;
+	}
+}
+
+bool GDScriptParser::declares_global_trait() const {
+	if (head == nullptr) {
+		return false;
+	}
+	for (const ClassNode::Member &member : head->members) {
+		if (member.type == ClassNode::Member::TRAIT && member.m_class != nullptr) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool GDScriptParser::are_same_script_file(const String &p_a, const String &p_b) {
+	if (p_a == p_b) {
+		return true;
+	}
+	// An exported script is stored as .gdc, but the registry and the loader may
+	// still refer to its .gd name.
+	if (GDScript::is_canonically_equal_paths(p_a, p_b)) {
+		return true;
+	}
+	// A script can be referred to by an absolute path and by its res:// path (the
+	// project scan registers res:// paths, while a script may be parsed from its
+	// absolute path). Both spellings name the same file.
+	ProjectSettings *settings = ProjectSettings::get_singleton();
+	if (settings != nullptr) {
+		return settings->localize_path(p_a) == settings->localize_path(p_b);
+	}
+	return false;
+}
+
+// Returns whether the script at p_path declares a top-level (and therefore
+// globally registered) trait named p_name.
+static bool _script_declares_trait(const String &p_path, const StringName &p_name) {
+	const String extension = p_path.get_extension().to_lower();
+	if (extension == "gdc") {
+		// Exported scripts are binary tokens. They carry no column information, so
+		// the match is less strict; only the file path is used as a dependency and
+		// the parser registers the trait if the declaration is really top-level.
+		Error err = OK;
+		Vector<uint8_t> buffer = FileAccess::get_file_as_bytes(p_path, &err);
+		if (err != OK || buffer.is_empty()) {
+			return false;
+		}
+		GDScriptTokenizerBuffer tokenizer;
+		if (tokenizer.set_code_buffer(buffer) != OK) {
+			return false;
+		}
+		GDScriptTokenizer::Token token = tokenizer.scan();
+		while (token.type != GDScriptTokenizer::Token::TK_EOF) {
+			if (token.type == GDScriptTokenizer::Token::TRAIT) {
+				const GDScriptTokenizer::Token name_token = tokenizer.scan();
+				if (name_token.type == GDScriptTokenizer::Token::IDENTIFIER && String(name_token.get_identifier()) == String(p_name)) {
+					return true;
+				}
+				token = name_token;
+				continue;
+			}
+			token = tokenizer.scan();
+		}
+		return false;
+	}
+
+	if (extension != "gd") {
+		return false;
+	}
+	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
+	if (file.is_null()) {
+		return false;
+	}
+	String source = file->get_as_text();
+	if (!source.contains("trait")) {
+		// Most scripts declare no trait, and tokenizing is not free.
+		return false;
+	}
+	source = source.remove_char(0xFEFF);
+
+	// Read the declaration with the tokenizer rather than matching lines: a trait
+	// written inside a multi-line string is not a declaration.
+	GDScriptTokenizerText tokenizer;
+	tokenizer.set_source_code(source);
+	GDScriptTokenizer::Token token = tokenizer.scan();
+	while (token.type != GDScriptTokenizer::Token::TK_EOF) {
+		// Only a declaration at the first column describes the whole file, which is
+		// what makes the trait global. A trait nested in an inner class is indented.
+		if (token.type == GDScriptTokenizer::Token::TRAIT && token.start_column == 1) {
+			const GDScriptTokenizer::Token name_token = tokenizer.scan();
+			if (name_token.type == GDScriptTokenizer::Token::IDENTIFIER && String(name_token.get_identifier()) == String(p_name)) {
+				return true;
+			}
+			token = name_token;
+			continue;
+		}
+		token = tokenizer.scan();
+	}
+	return false;
+}
+
+static String _find_trait_declaration_in_dir(const String &p_dir, const StringName &p_name, int p_depth) {
+	constexpr int MAX_DEPTH = 64;
+	if (p_depth > MAX_DEPTH) {
+		return String();
+	}
+	if (FileAccess::exists(p_dir.path_join(".gdignore"))) {
+		// The project does not include this directory.
+		return String();
+	}
+
+	Ref<DirAccess> dir = DirAccess::open(p_dir);
+	if (dir.is_null()) {
+		return String();
+	}
+
+	String found;
+	dir->list_dir_begin();
+	for (String name = dir->get_next(); !name.is_empty(); name = dir->get_next()) {
+		if (name.begins_with(".")) {
+			// Project data and version control directories.
+			continue;
+		}
+		const String full_path = p_dir.path_join(name);
+		if (dir->current_is_dir()) {
+			if (dir->is_link(full_path)) {
+				// A link may point back to an ancestor; the depth bound alone would
+				// scan such a tree many times.
+				continue;
+			}
+			found = _find_trait_declaration_in_dir(full_path, p_name, p_depth + 1);
+		} else {
+			const String extension = name.get_extension().to_lower();
+			if (extension == "gd" || extension == "gdc") {
+				if (_script_declares_trait(full_path, p_name)) {
+					found = full_path;
+				}
+			}
+		}
+		if (!found.is_empty()) {
+			break;
+		}
+	}
+	dir->list_dir_end();
+
+	return found;
+}
+
+// Resolves a global trait name to the script declaring it. The registry only
+// knows scripts this process has parsed (or that the editor project scan found),
+// which is not enough in a game process or when the consumer loads first, so the
+// declaration is looked up in the project itself as well.
+static String _find_trait_declaration_file(const StringName &p_name) {
+	const String known_path = GDScriptLanguage::get_global_trait_path(p_name);
+	if (!known_path.is_empty()) {
+		return known_path;
+	}
+
+	// A targeted search for one name, not a full index: it must not register
+	// unrelated traits (the editor's project scan does that in TOOLS_ENABLED
+	// builds, and reports name conflicts while doing it).
+	const String found_path = _find_trait_declaration_in_dir("res://", p_name, 0);
+	if (found_path.is_empty()) {
+		return String();
+	}
+	if (found_path.get_extension().to_lower() != "gdc") {
+		// A text declaration matched at the first column is known to be global:
+		// remember it the same way parsing the declaring script would.
+		GDScriptLanguage::register_global_trait(p_name, found_path);
+	}
+	// Prefer the canonical (.gd) path: an exported script is stored as .gdc and the
+	// loader remaps the canonical path back to it.
+	return GDScript::canonicalize_path(found_path);
+}
+
+const List<String> GDScriptParser::get_dependencies() const {
+	List<String> dependencies;
+	for (const StringName &trait_name : trait_dependencies) {
+		// A trait declared at the top level of this script is resolved in place (the
+		// parser tree already has it), no other file is needed. The global registry
+		// may name another file for the same short name, but that is an ambiguity
+		// diagnostic, not a dependency of this script.
+		bool declared_here = false;
+		if (head != nullptr) {
+			for (const ClassNode::Member &member : head->members) {
+				if (member.type == ClassNode::Member::TRAIT && member.m_class != nullptr && member.m_class->identifier != nullptr && member.m_class->identifier->name == trait_name) {
+					declared_here = true;
+					break;
+				}
+			}
+		}
+		if (declared_here) {
+			continue;
+		}
+		const String declaration_path = _find_trait_declaration_file(trait_name);
+		if (declaration_path.is_empty()) {
+			continue;
+		}
+		// A trait of this same script is no resource dependency. The registry and the
+		// parser can spell the same file differently (res:// vs an absolute path, or
+		// .gd vs the exported .gdc), so compare the paths as file identities.
+		if (are_same_script_file(declaration_path, script_path)) {
+			continue;
+		}
+		dependencies.push_back(declaration_path);
+	}
+	return dependencies;
+}
+
 GDScriptParser::ClassNode *GDScriptParser::find_class(const String &p_qualified_name) const {
 	String first = p_qualified_name.get_slice("::", 0);
 
@@ -1163,7 +1382,22 @@ GDScriptParser::TraitNode *GDScriptParser::parse_trait(bool p_is_static) {
 			// the trait was parsed), and the trait's identity, which `is` and the
 			// global registry rely on, must not depend on it.
 			n_trait->fqcn = GDScript::canonicalize_path(script_path) + "::" + n_trait->identifier->name;
-			GDScriptLanguage::register_global_trait(n_trait->identifier->name, script_path);
+			// The registry may already know this same declaration through another
+			// spelling of its path (the project scan uses res:// paths while a script
+			// can be parsed from an absolute path). Trait identity is built from the
+			// path the script is parsed with, so keep the registry naming that spelling;
+			// otherwise "uses" and "is" would resolve the declaration by a different
+			// path and load a second copy of the script.
+			const StringName trait_name = n_trait->identifier->name;
+			if (GDScriptLanguage::has_global_trait(trait_name)) {
+				const String known_path = GDScriptLanguage::get_global_trait_path(trait_name);
+				if (!known_path.is_empty() && known_path != script_path &&
+						GDScriptLanguage::get_global_trait_conflict_path(trait_name).is_empty() &&
+						are_same_script_file(known_path, script_path)) {
+					GDScriptLanguage::unregister_global_trait(trait_name);
+				}
+			}
+			GDScriptLanguage::register_global_trait(trait_name, script_path);
 		} else if (n_trait->outer) {
 			String fqcn = n_trait->outer->fqcn;
 			if (fqcn.is_empty()) {
@@ -1172,6 +1406,16 @@ GDScriptParser::TraitNode *GDScriptParser::parse_trait(bool p_is_static) {
 			n_trait->fqcn = fqcn + "::" + n_trait->identifier->name;
 		} else {
 			n_trait->fqcn = n_trait->identifier->name;
+		}
+
+		// The trailing comment of the declaration line belongs to the trait, like it
+		// does for classes (the formatter prints it back from the TraitNode).
+		if (check(GDScriptTokenizer::Token::COMMENT)) {
+			n_trait->inline_comment = check_for_comment();
+		} else if (n_trait->identifier != nullptr && !n_trait->identifier->inline_comment.is_empty()) {
+			// A comment that ended up on the identifier still describes the declaration.
+			n_trait->inline_comment = n_trait->identifier->inline_comment;
+			n_trait->identifier->inline_comment.clear();
 		}
 
 		// `trait Name` on its own means the whole file is the trait, so it has
@@ -1196,6 +1440,15 @@ GDScriptParser::TraitNode *GDScriptParser::parse_trait(bool p_is_static) {
 	}
 
 	consume(GDScriptTokenizer::Token::COLON, R"(Expected ":" after trait declaration.)");
+
+	// Same as for classes: the comment after the colon is the declaration's inline
+	// comment, not the first comment of the body.
+	if (check(GDScriptTokenizer::Token::COMMENT)) {
+		n_trait->inline_comment = check_for_comment();
+	} else if (n_trait->identifier != nullptr && !n_trait->identifier->inline_comment.is_empty()) {
+		n_trait->inline_comment = n_trait->identifier->inline_comment;
+		n_trait->identifier->inline_comment.clear();
+	}
 
 	bool multiline = match(GDScriptTokenizer::Token::NEWLINE);
 
@@ -1244,6 +1497,30 @@ GDScriptParser::UsesNode *GDScriptParser::parse_uses() {
 			n_uses->fqtn += ".";
 		}
 		n_uses->fqtn += String(n_uses->name[i]->name);
+	}
+
+	// A single name may name a trait declared in another script: record it so the
+	// declaring script becomes a dependency (see get_dependencies()). Dotted paths
+	// name a trait of this script's inner classes and need no other file.
+	if (!n_uses->fqtn.is_empty() && !n_uses->fqtn.contains(".")) {
+		const StringName trait_name = n_uses->fqtn;
+		if (!trait_dependencies.has(trait_name)) {
+			trait_dependencies.push_back(trait_name);
+		}
+		// Fill the declaration path right away when the declaring script is known
+		// already; the loader resolves it later otherwise.
+		const String known_path = GDScriptLanguage::get_global_trait_path(trait_name);
+		if (!known_path.is_empty() && !are_same_script_file(known_path, script_path)) {
+			n_uses->path = known_path;
+		}
+	}
+
+	// The trailing comment of the statement belongs to the UsesNode; the formatter
+	// prints it back from there (the identifier chain does not keep it).
+	n_uses->inline_comment = check_for_comment();
+	if (!n_uses->name.is_empty() && !n_uses->name[n_uses->name.size() - 1]->inline_comment.is_empty()) {
+		n_uses->inline_comment = n_uses->name[n_uses->name.size() - 1]->inline_comment;
+		n_uses->name[n_uses->name.size() - 1]->inline_comment.clear();
 	}
 
 	complete_extents(n_uses);
@@ -1470,18 +1747,30 @@ void GDScriptParser::parse_class_body(bool p_is_multiline) {
 					current_class->members[current_class->members.size() - 1].m_class->header_comment = member_comment_headers;
 				}
 				break;
-			case GDScriptTokenizer::Token::TRAIT:
+			case GDScriptTokenizer::Token::TRAIT: {
 				if (current_class != nullptr && current_class->type == Node::TRAIT) {
 					push_error(R"(Traits cannot contain other traits.)");
 				}
+				const uint32_t members_before = current_class->members.size();
 				parse_class_member(&GDScriptParser::parse_trait, AnnotationInfo::NONE, "trait");
-				break;
-			case GDScriptTokenizer::Token::TK_USES:
+				if (current_class->members.size() > members_before) {
+					ClassNode::Member &trait_member = current_class->members[current_class->members.size() - 1];
+					if (trait_member.type == ClassNode::Member::TRAIT && trait_member.m_class != nullptr) {
+						trait_member.m_class->header_comment = member_comment_headers;
+					}
+				}
+			} break;
+			case GDScriptTokenizer::Token::TK_USES: {
 				// `uses` is not a member, it brings in a trait's members.
 				advance();
-				parse_uses();
+				UsesNode *uses = parse_uses();
+				if (uses != nullptr) {
+					// The comments above the statement are kept on the node itself: uses is
+					// not a class member, so they cannot be attached through the member list.
+					uses->header_comment = member_comment_headers;
+				}
 				end_statement("uses");
-				break;
+			} break;
 			case GDScriptTokenizer::Token::ENUM:
 				parse_class_member(&GDScriptParser::parse_enum, AnnotationInfo::NONE, "enum");
 				if (!current_class->members.is_empty()) {
@@ -1656,6 +1945,14 @@ GDScriptParser::VariableNode *GDScriptParser::parse_variable(bool p_is_static, b
 
 	// For setter and getters properties (hence the check for ":").
 	if (p_allow_property && match(GDScriptTokenizer::Token::COLON)) {
+		// A comment may sit between the property colon and the line break, e.g.
+		// `var x = 1: # comment` followed by an indented `get:`/`set:` block.
+		// Consume it before looking for the newline, otherwise the indented block
+		// is mistaken for a single-line get/set and parsing fails with
+		// "Expected \"get\" or \"set\" for property declaration".
+		if (check(GDScriptTokenizer::Token::COMMENT)) {
+			variable->inline_comment = check_for_comment();
+		}
 		if (match(GDScriptTokenizer::Token::NEWLINE)) {
 			return parse_property(variable, true);
 		} else {
@@ -3489,7 +3786,11 @@ GDScriptParser::ExpressionNode *GDScriptParser::parse_precedence(Precedence p_pr
 
 		if (check(GDScriptTokenizer::Token::COMMENT)) {
 			previous_operand->inline_comment = check_for_comment();
-			match(GDScriptTokenizer::Token::NEWLINE);
+			// Do not consume the newline that follows the comment: at statement
+			// level it terminates the statement, and eating it here made the
+			// caller's end_statement() see the next line's first token instead
+			// ("Expected end of statement after variable declaration"). Inside
+			// brackets the newline token does not exist, so this is a no-op there.
 		}
 	}
 
@@ -5521,6 +5822,26 @@ bool GDScriptParser::abstract_annotation(AnnotationNode *p_annotation, Node *p_t
 		return true;
 	}
 	ERR_FAIL_V_MSG(false, R"("@abstract" annotation can only be applied to classes and functions.)");
+}
+
+bool GDScriptParser::observable_annotation(AnnotationNode *p_annotation, Node *p_target, ClassNode *p_class) {
+	// The observable behavior (signal generation and setter injection) is implemented by
+	// the analyzer. Here we only reject repeating the annotation, like @export does, since
+	// a variable can only be made observable once.
+	ERR_FAIL_NULL_V(p_target, false);
+
+	for (const AnnotationNode *annotation : p_target->annotations) {
+		if (annotation->name == SNAME("@observable")) {
+			if (annotation == p_annotation) {
+				// This is the first @observable annotation of the variable.
+				return true;
+			}
+			push_error(R"(Annotation "@observable" cannot be used with another "@observable" annotation.)", p_annotation);
+			return false;
+		}
+	}
+
+	return true;
 }
 
 bool GDScriptParser::onready_annotation(AnnotationNode *p_annotation, Node *p_target, ClassNode *p_class) {

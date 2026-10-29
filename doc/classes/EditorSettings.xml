@@ -254,9 +254,6 @@
 		<member name="asset_store/use_threads" type="bool" setter="" getter="">
 			If [code]true[/code], the Asset Store uses multiple threads for its HTTP requests. This prevents the Asset Store from blocking the main thread for every loaded asset.
 		</member>
-		<member name="editor/plugins/global_enabled" type="PackedStringArray" setter="" getter="">
-			Names of addons under the editor data directory's [code]addons[/code] folder that are enabled globally. Global plugins run in every project opened with this editor installation. Disabled by default; enabling one asks for confirmation. A project addon with the same directory name shadows the global one.
-		</member>
 		<member name="debugger/auto_switch_to_remote_scene_tree" type="bool" setter="" getter="">
 			If [code]true[/code], automatically switches to the [b]Remote[/b] scene tree when running the project from the editor. If [code]false[/code], stays on the [b]Local[/b] scene tree when running the project from the editor.
 			[b]Warning:[/b] Enabling this setting can cause stuttering when running a project with a large amount of nodes (typically a few thousands of nodes or more), even if the editor window isn't focused. This is due to the remote scene tree being updated every second regardless of whether the editor is focused.
@@ -335,6 +332,9 @@
 		</member>
 		<member name="docks/scene_tree/start_create_dialog_fully_expanded" type="bool" setter="" getter="">
 			If [code]true[/code], the Create dialog (Create New Node/Create New Resource) will start with all its sections expanded. Otherwise, sections will be collapsed until the user starts searching (which will automatically expand sections as needed).
+		</member>
+		<member name="editor/plugins/global_enabled" type="PackedStringArray" setter="" getter="">
+			Names of addons under the editor data directory's [code]addons[/code] folder that are enabled globally. Global plugins run in every project opened with this editor installation. Disabled by default; enabling one asks for confirmation. A project addon with the same directory name shadows the global one.
 		</member>
 		<member name="editors/2d/auto_resample_delay" type="float" setter="" getter="">
 			Delay time for automatic resampling in the 2D editor (in seconds).
@@ -1290,6 +1290,9 @@
 		<member name="interface/theme/relationship_line_opacity" type="float" setter="" getter="">
 			The opacity to use when drawing relationship lines in the editor's [Tree]-based GUIs (such as the Scene tree dock).
 		</member>
+		<member name="interface/theme/script_reveal_on_open" type="bool" setter="" getter="">
+			If [code]true[/code], opening a script for the first time plays a short line-by-line reveal in the script editor's text area. The reveal is only used when [member interface/theme/ui_animations] is enabled and [member interface/theme/ui_animations_style] is [b]Expressive[/b] or [b]Custom[/b] ([b]Custom[/b] uses the [b]Expressive[/b] base table); with [b]Subtle[/b] or with animations disabled the text stays static. It never replays when switching back to an already opened script.
+		</member>
 		<member name="interface/theme/spacing_preset" type="String" setter="" getter="">
 			The editor theme spacing preset to use. See also [member interface/theme/base_spacing] and [member interface/theme/additional_spacing].
 		</member>
@@ -1299,41 +1302,38 @@
 		<member name="interface/theme/ui_animations" type="bool" setter="" getter="">
 			If [code]true[/code], transition animations are enabled on editor UI controls (buttons, tabs, trees, menus, lists, scrollbars, sliders, spin boxes). How expressive these are is set by [member interface/theme/ui_animations_style]. When disabled, all state changes are drawn instantly. Consider disabling it if you are sensitive to motion or on low-end hardware.
 		</member>
-		<member name="interface/theme/ui_animations_style" type="String" setter="" getter="">
-			The animation style for editor UI transitions. [b]Subtle[/b] keeps short, motion-minimal transitions; [b]Expressive[/b] adds bouncy overshoot, sliding highlights and springy tab movement. Requires [member interface/theme/ui_animations] to be enabled. Users sensitive to motion should stay on [b]Subtle[/b] or disable animations entirely. The style switches to [b]Custom[/b] automatically when any animation parameter differs from the selected preset: picking [b]Subtle[/b] or [b]Expressive[/b] overwrites the parameters with that preset, while picking [b]Custom[/b] keeps the current values.
-		</member>
-		<member name="interface/theme/ui_animations/speed_scale" type="float" setter="" getter="">
-			Multiplies the duration of all editor UI animations; higher values make transitions finish faster. Resolved durations are clamped to 0.06-0.26 seconds (exit animations to 0.04-0.16 seconds), so extreme values stay within the perceptibility budget. Changing any animation parameter switches the style to [b]Custom[/b].
-		</member>
-		<member name="interface/theme/ui_animations/motion_amount" type="float" setter="" getter="">
-			Controls how much pop-in transform movement (scale and small offsets) the animations use. [code]0[/code] keeps pure fades, [code]1[/code] uses the full preset transforms.
-		</member>
 		<member name="interface/theme/ui_animations/button_bloom_px" type="int" setter="" getter="">
 			How many pixels an ordinary button's background grows outwards when hovered.
 		</member>
 		<member name="interface/theme/ui_animations/button_press_squash_px" type="int" setter="" getter="">
 			How many pixels a pressed button shrinks inwards.
 		</member>
-		<member name="interface/theme/ui_animations/row_highlight_slide_px" type="int" setter="" getter="">
-			Horizontal distance a tree or list row highlight slides in from.
-		</member>
 		<member name="interface/theme/ui_animations/menu_highlight_slide_px" type="int" setter="" getter="">
 			Horizontal distance a menu item highlight slides in from.
 		</member>
-		<member name="interface/theme/ui_animations/tab_lift_px" type="int" setter="" getter="">
-			How many pixels the selected tab is lifted upwards. The same amount of room is reserved above the script panes.
-		</member>
-		<member name="interface/theme/ui_animations/popup_open_scale" type="float" setter="" getter="">
-			Starting scale of popup menus when they open. [code]1.0[/code] disables the scale-up.
+		<member name="interface/theme/ui_animations/motion_amount" type="float" setter="" getter="">
+			Controls how much pop-in transform movement (scale and small offsets) the animations use. [code]0[/code] keeps pure fades, [code]1[/code] uses the full preset transforms.
 		</member>
 		<member name="interface/theme/ui_animations/popup_open_ms" type="int" setter="" getter="">
 			Duration of the popup menu opening animation in milliseconds.
 		</member>
+		<member name="interface/theme/ui_animations/popup_open_scale" type="float" setter="" getter="">
+			Starting scale of popup menus when they open. [code]1.0[/code] disables the scale-up.
+		</member>
+		<member name="interface/theme/ui_animations/row_highlight_slide_px" type="int" setter="" getter="">
+			Horizontal distance a tree or list row highlight slides in from.
+		</member>
 		<member name="interface/theme/ui_animations/script_reveal_line_delay_ms" type="int" setter="" getter="">
 			Delay between lines in the script reveal animation, in milliseconds. [code]0[/code] disables the per-line stagger.
 		</member>
-		<member name="interface/theme/script_reveal_on_open" type="bool" setter="" getter="">
-			If [code]true[/code], opening a script for the first time plays a short line-by-line reveal in the script editor's text area. The reveal is only used when [member interface/theme/ui_animations] is enabled and [member interface/theme/ui_animations_style] is [b]Expressive[/b]; it never replays when switching back to an already opened script.
+		<member name="interface/theme/ui_animations/speed_scale" type="float" setter="" getter="">
+			Multiplies the duration of all editor UI animations; higher values make transitions finish faster. Resolved durations are clamped to 0.06-0.26 seconds (exit animations to 0.04-0.16 seconds), so extreme values stay within the perceptibility budget. Changing any animation parameter switches the style to [b]Custom[/b].
+		</member>
+		<member name="interface/theme/ui_animations/tab_lift_px" type="int" setter="" getter="">
+			How many pixels the selected tab is lifted upwards. The same amount of room is reserved above the script panes.
+		</member>
+		<member name="interface/theme/ui_animations_style" type="String" setter="" getter="">
+			The animation style for editor UI transitions. [b]Subtle[/b] keeps short, motion-minimal transitions; [b]Expressive[/b] adds bouncy overshoot, sliding highlights and springy tab movement. Requires [member interface/theme/ui_animations] to be enabled. Users sensitive to motion should stay on [b]Subtle[/b] or disable animations entirely. The style switches to [b]Custom[/b] automatically when any animation parameter differs from the selected preset: picking [b]Subtle[/b] or [b]Expressive[/b] overwrites the parameters with that preset, while picking [b]Custom[/b] keeps the current values.
 		</member>
 		<member name="interface/theme/use_monospace_font_for_editor_symbols" type="bool" setter="" getter="">
 			If [code]true[/code], use the monospace font for some labels in the editor that display code symbols, such as signals, properties, and methods.
@@ -1719,6 +1719,21 @@
 		</member>
 		<member name="text_editor/script_list/list_script_names_as" type="int" setter="" getter="">
 			Specifies how script paths should be displayed in Script Editor's script list. If using the "Name" option and some scripts share the same file name, more parts of their paths are revealed to avoid conflicts.
+		</member>
+		<member name="text_editor/script_list/outline_show_constants" type="bool" setter="" getter="">
+			If [code]true[/code], the members outline lists the script's constants. See also [member text_editor/script_list/show_members_overview].
+		</member>
+		<member name="text_editor/script_list/outline_show_enums" type="bool" setter="" getter="">
+			If [code]true[/code], the members outline lists the script's enums. See also [member text_editor/script_list/show_members_overview].
+		</member>
+		<member name="text_editor/script_list/outline_show_methods" type="bool" setter="" getter="">
+			If [code]true[/code], the members outline lists the script's methods. See also [member text_editor/script_list/show_members_overview].
+		</member>
+		<member name="text_editor/script_list/outline_show_properties" type="bool" setter="" getter="">
+			If [code]true[/code], the members outline lists the script's variables. See also [member text_editor/script_list/show_members_overview].
+		</member>
+		<member name="text_editor/script_list/outline_show_signals" type="bool" setter="" getter="">
+			If [code]true[/code], the members outline lists the script's signals. See also [member text_editor/script_list/show_members_overview].
 		</member>
 		<member name="text_editor/script_list/script_temperature_enabled" type="bool" setter="" getter="">
 			If [code]true[/code], the names of recently opened scripts in the Script Editor are highlighted with the accent color, with its intensity based on how recently they were opened.

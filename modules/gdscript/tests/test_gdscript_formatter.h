@@ -69,6 +69,14 @@ namespace GDScriptTests {
 	} while (false);
 #define CHECK_FORMAT_FORMAT "\n---\n%s\n---\n"
 
+// Formats `code` and, if that succeeds, formats the result once more: the formatter
+// must be idempotent, meaning its own output formats to itself byte for byte.
+#define CHECK_FORMAT_ROUND_TRIP(code, pre_formatted) \
+	do { \
+		CHECK_FORMAT(code, pre_formatted); \
+		CHECK_FORMAT(pre_formatted, pre_formatted); \
+	} while (false);
+
 // The GDSCRIPT macro does two things:
 // 1. Removes the first \n in the string (all GDSCRIPT macro calls must begin with a \n)
 // 2. <*noop*> is there to fix issues with {root}/misc/scripts/header_guards.sh that refuses
@@ -4388,5 +4396,390 @@ signal custom_changed(value)
 @observable("custom_changed") var custom := 2
 )"));
 }
+
+TEST_SUITE("[Modules][GDScript][GDScriptFormatter][Traits]") {
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Traits] Block trait with a body round-trips") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+trait Serializable:
+	var version := 1
+<*noop*>
+<*noop*>
+	func get_version():
+		return version
+)"),
+				GDSCRIPT(R"(
+trait Serializable:
+	var version := 1
+<*noop*>
+<*noop*>
+	func get_version():
+		return version
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Traits] Uses inside a trait body round-trips") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+trait Serializable:
+	uses Helpers.Mixin
+
+	func get_version():
+		return version
+)"),
+				GDSCRIPT(R"(
+trait Serializable:
+	uses Helpers.Mixin
+
+	func get_version():
+		return version
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Traits] File-level trait round-trips") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+trait Describable
+
+var label := "hi"
+<*noop*>
+<*noop*>
+func describe():
+	return label
+)"),
+				GDSCRIPT(R"(
+trait Describable
+
+var label := "hi"
+<*noop*>
+<*noop*>
+func describe():
+	return label
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Traits] Uses lines with nested trait paths round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+class_name Consumer
+
+uses Outer.Inner
+uses Helpers.Mixin
+
+var amount := 10
+)"),
+				GDSCRIPT(R"(
+class_name Consumer
+<*noop*>
+<*noop*>
+uses Outer.Inner
+uses Helpers.Mixin
+
+var amount := 10
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Traits] Trait declared inside an inner class round-trips") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+class Host:
+	var host_var := 0
+
+	trait Mixin:
+		var mixin_var := 1
+)"),
+				GDSCRIPT(R"(
+class Host:
+	var host_var := 0
+
+	trait Mixin:
+		var mixin_var := 1
+)"));
+	}
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Traits] Block trait declaration comments round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+# A reusable bundle of members.
+trait Serializable: # Keeps a version field.
+	var version := 1
+)"),
+				GDSCRIPT(R"(
+# A reusable bundle of members.
+trait Serializable: # Keeps a version field.
+	var version := 1
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Traits] File-level trait declaration comment round-trips") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+# The whole file describes this trait.
+trait Describable
+
+var label := "hi"
+)"),
+				GDSCRIPT(R"(
+# The whole file describes this trait.
+trait Describable
+
+var label := "hi"
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Traits] Uses statement comments round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+class Consumer:
+	# Brings in the helper members.
+	uses Helpers.Mixin # Inline note.
+<*noop*>
+	var amount := 10
+)"),
+				GDSCRIPT(R"(
+class Consumer:
+	# Brings in the helper members.
+	uses Helpers.Mixin # Inline note.
+<*noop*>
+	var amount := 10
+)"));
+	}
+} // TEST_SUITE("[Modules][GDScript][GDScriptFormatter][Traits]")
+
+TEST_SUITE("[Modules][GDScript][GDScriptFormatter][Annotations]") {
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Script-level annotations with named arguments round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+@tool
+@Author("deer", version = 2)
+class_name Annotated
+extends Node
+<*noop*>
+<*noop*>
+var kept := true
+)"),
+				GDSCRIPT(R"(
+@tool
+@Author("deer", version = 2)
+class_name Annotated
+extends Node
+<*noop*>
+<*noop*>
+var kept := true
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Static unload and abstract script annotations round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+@static_unload
+@abstract
+class_name Base
+<*noop*>
+<*noop*>
+var base_field := 1
+)"),
+				GDSCRIPT(R"(
+@static_unload
+@abstract
+class_name Base
+<*noop*>
+<*noop*>
+var base_field := 1
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Inner class annotations round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+@tag("inner")
+class Inner:
+<*noop*>
+<*noop*>
+	var inner_var := 1
+)"),
+				GDSCRIPT(R"(
+@tag("inner")
+class Inner:
+<*noop*>
+<*noop*>
+	var inner_var := 1
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Signal and constant annotations with named arguments round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+@meta("signal-meta", reliable = true) signal state_changed(old_state: int, new_state: int)
+
+@meta("constant-meta", level = 3) const MAX_LEVEL := 10
+)"),
+				GDSCRIPT(R"(
+@meta("signal-meta", reliable = true) signal state_changed(old_state: int, new_state: int)
+
+@meta("constant-meta", level = 3) const MAX_LEVEL := 10
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Export group annotations round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+@export_group("Extras")
+@export_subgroup("Labels")
+
+var label := "x"
+)"),
+				GDSCRIPT(R"(
+@export_group("Extras")
+@export_subgroup("Labels")
+
+var label := "x"
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Export group annotations with named arguments round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+@export_group("Extras", prefix = "extra_")
+@export_subgroup("Labels", prefix = "label_")
+
+var label := "x"
+)"),
+				GDSCRIPT(R"(
+@export_group("Extras", prefix = "extra_")
+@export_subgroup("Labels", prefix = "label_")
+
+var label := "x"
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Export group annotations without a trailing blank line round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+@export_group("Extras")
+@export_subgroup("Labels")
+var label := "x"
+)"),
+				GDSCRIPT(R"(
+@export_group("Extras")
+@export_subgroup("Labels")
+var label := "x"
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Export group annotations after a blank line round-trip") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+var before := 1
+
+@export_group("Extras")
+var after := 2
+)"),
+				GDSCRIPT(R"(
+var before := 1
+
+@export_group("Extras")
+var after := 2
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Statement annotation on a local variable round-trips") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+func process():
+	@warning_ignore("unused_variable")
+	var temp = 1
+	print(temp)
+)"),
+				GDSCRIPT(R"(
+func process():
+	@warning_ignore("unused_variable") var temp = 1
+	print(temp)
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Statement annotation on an expression statement round-trips") {
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+func consume():
+	@warning_ignore("return_value_discarded")
+	discard_me()
+)"),
+				GDSCRIPT(R"(
+func consume():
+	@warning_ignore("return_value_discarded")
+	discard_me()
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Unsupported annotation placement fails closed instead of dropping code") {
+		const String code =
+				GDSCRIPT(R"(
+@tag("nope")
+trait Rejected:
+	var x = 1
+)");
+		GDScriptFormat formatter;
+		String output;
+		const Error err = formatter.format(code, output);
+		CHECK(err == FAILED);
+		// Fail-closed: no partial output is written, so callers such as the script
+		// editor's "Format Code" and format-on-save keep the original text.
+		CHECK(output.is_empty());
+	}
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Warning ignore region annotations fail closed instead of being dropped") {
+		// @warning_ignore_start/@warning_ignore_restore are applied by the parser and are
+		// not kept in the syntax tree: formatting the script would silently drop them, so
+		// the formatter keeps the original text at every scope.
+		const String script_level =
+				GDSCRIPT(R"(
+# Region annotations change parser state.
+@warning_ignore_start("unused_variable")
+<*noop*>
+var value = 1
+<*noop*>
+@warning_ignore_restore("unused_variable")
+)");
+		const String class_level =
+				GDSCRIPT(R"(
+class Inner:
+	# The region is only meaningful while parsing.
+	@warning_ignore_start("unused_variable")
+	var inner = 1
+	@warning_ignore_restore("unused_variable")
+)");
+		const String function_level =
+				GDSCRIPT(R"(
+func test():
+	# The region is only meaningful while parsing.
+	@warning_ignore_start("unused_variable")
+	var local = 1
+	@warning_ignore_restore("unused_variable")
+	print(local)
+)");
+		const String codes[] = { script_level, class_level, function_level };
+		for (const String &code : codes) {
+			GDScriptFormat formatter;
+			String output;
+			const Error err = formatter.format(code, output);
+			CHECK(err == FAILED);
+			CHECK(output.is_empty());
+			// The reason is reported so the editor can explain why formatting is skipped.
+			CHECK(!formatter.get_parser_errors().is_empty());
+		}
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Region annotation names in strings and comments do not disable formatting") {
+		// Only annotation tokens count: a string or a comment that mentions the name is
+		// ordinary content and must format normally.
+		CHECK_FORMAT_ROUND_TRIP(GDSCRIPT(R"(
+# A comment that mentions @warning_ignore_start must still format.
+var message := "@warning_ignore_start"
+var restore_name := "@warning_ignore_restore"
+)"),
+				GDSCRIPT(R"(
+# A comment that mentions @warning_ignore_start must still format.
+var message := "@warning_ignore_start"
+var restore_name := "@warning_ignore_restore"
+)"));
+	}
+
+	TEST_CASE("[Modules][GDScript][GDScriptFormatter][Annotations] Comment-only scripts fail closed instead of losing the comments") {
+		const String code =
+				GDSCRIPT(R"(
+# Only a comment, no declarations.
+)");
+		GDScriptFormat formatter;
+		String output;
+		const Error err = formatter.format(code, output);
+		CHECK(err == FAILED);
+		CHECK(output.is_empty());
+		// This is the mark_unsupported() path: a parser error explains the refusal.
+		const List<GDScriptParser::ParserError> &errors = formatter.get_parser_errors();
+		REQUIRE(!errors.is_empty());
+		CHECK(errors.front()->get().message.contains("cannot preserve this code"));
+	}
+} // TEST_SUITE("[Modules][GDScript][GDScriptFormatter][Annotations]")
 
 } //namespace GDScriptTests

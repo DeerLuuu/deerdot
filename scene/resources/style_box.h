@@ -64,7 +64,9 @@ class StyleBox : public Resource {
 		Variant from;
 		Variant to;
 		Variant current;
-		real_t start_time = 0;
+		// Microsecond clock value, so it must hold OS::get_ticks_usec() exactly;
+		// real_t is float on the default single-precision build.
+		double start_time = 0.0;
 	};
 
 	struct AnimationState {

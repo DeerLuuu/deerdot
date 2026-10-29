@@ -125,7 +125,12 @@ void StyleBox::end_animation_group(StringName p_id) {
 			// If it's the first frame of the exit animation,
 			// increase the end time by exit duration to trigger the animation.
 			if (!current_state.is_exiting) {
-				current_state.end_time = current_time + sb->exit_info.duration;
+				// end_time uses the microsecond clock of get_ticks_usec(), so the
+				// duration (seconds) must be converted like in get_animated_value().
+				// Without the conversion the exit animation ends immediately, which
+				// draws the old box for a single frame at full opacity: a visible
+				// blink whenever a Tree/ItemList row loses selection or hover.
+				current_state.end_time = current_time + (uint64_t)(sb->exit_info.duration * 1000000.0);
 				current_state.is_exiting = true;
 			}
 
@@ -168,7 +173,7 @@ void StyleBox::begin_draw(RID p_canvas_item, const Rect2 &p_rect) const {
 
 		// If any stylebox draws to this group, it's no longer exitng.
 		if (current_state.is_exiting) {
-			current_state.end_time = current_state.current_time + normal_info.duration;
+			current_state.end_time = current_state.current_time + (uint64_t)(normal_info.duration * 1000000.0);
 			current_state.is_exiting = false;
 		}
 	}

@@ -797,6 +797,10 @@ private:
 
 	bool allow_reselect = false;
 	bool allow_search = true;
+	// When false, item styleboxes are drawn without the StyleBox transition
+	// animations (the exit fade/slide of a row that stops being hovered or
+	// selected). Docks whose rows are rebuilt often can turn this off.
+	bool stylebox_animations_enabled = true;
 
 	bool force_edit_checkbox_only_on_checkbox = false;
 
@@ -985,6 +989,9 @@ public:
 
 	void set_allow_reselect(bool p_allow);
 	bool get_allow_reselect() const;
+
+	void set_stylebox_animations_enabled(bool p_enabled);
+	bool get_stylebox_animations_enabled() const;
 
 	void set_allow_search(bool p_allow);
 	bool get_allow_search() const;

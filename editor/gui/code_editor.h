@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/editor_language.h"
+#include "core/variant/callable.h"
 #include "scene/gui/box_container.h"
 #include "scene/gui/code_edit.h"
 #include "scene/gui/dialogs.h"
@@ -155,6 +156,41 @@ public:
 	bool line_col_changed_for_result = false;
 
 	FindReplaceBar();
+};
+
+// Shared CPU-clock driver for the editor's one-shot "reveal" shaders: the
+// script editor's ghost-code reveal and the FileSystem dock's row stagger.
+// A canvas_item shader's TIME only advances on frames that are actually drawn,
+// and the editor's low-processor mode skips drawing while idle, so shaders
+// timed from TIME froze at t=0 between draws and their content stayed invisible
+// until the material was removed (audit UX-F1/F2). This node owns the animation
+// instead: on every processed frame it advances the material's "elapsed"
+// uniform from the main loop delta and requests a redraw of its target, which
+// also makes the editor render while the reveal plays. Leaving the tree (dock
+// layout changes, script editors moving into panes or popouts) suspends the
+// drive and re-entering resumes it, so a reparent can never strand the reveal
+// material half-way (t46 L1). Once the animation is over it calls the finish
+// Callable and frees itself.
+class EditorRevealRunner : public Node {
+	GDSOFTCLASS(EditorRevealRunner, Node);
+
+	double elapsed = 0.0;
+	double duration = 0.0;
+	ObjectID target_id;
+	Ref<ShaderMaterial> material;
+	Callable on_finished;
+
+	void _finish();
+
+protected:
+	void _notification(int p_what);
+
+public:
+	// Starts driving p_material's "elapsed" uniform from 0 to
+	// p_duration_seconds and redraws p_target every processed frame.
+	// p_on_finished is called exactly once when the animation ends. The caller
+	// must add the runner to the tree; it frees itself afterwards.
+	void start(CanvasItem *p_target, const Ref<ShaderMaterial> &p_material, double p_duration_seconds, const Callable &p_on_finished);
 };
 
 typedef void (*CodeTextEditorCodeCompleteFunc)(void *p_ud, const String &p_code, List<EditorLanguage::CompletionOption> *r_options, bool &r_forced);

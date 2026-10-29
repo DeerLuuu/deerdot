@@ -15,7 +15,7 @@
 		print(f"{{braces}} {name.to_upper()}")   # {braces} WORLD
 		[/codeblock]
 		[b]Safe navigation operator[/b]
-		[code]a?.b[/code] evaluates [code]a[/code] exactly once: if it is [code]null[/code], the whole remaining chain ([code].c[/code], calls, subscripts) is skipped and the expression yields [code]null[/code]; otherwise it behaves like [code]a.b[/code]. Only [code]null[/code] is guarded — a freed object still errors (use [method @GlobalScope.is_instance_valid] for that). Safe navigation cannot be the target of an assignment.
+		[code]a?.b[/code] evaluates [code]a[/code] exactly once: if it is [code]null[/code], the whole remaining chain ([code].c[/code], calls, subscripts) is skipped and the expression yields [code]null[/code]; otherwise it behaves like [code]a.b[/code]. Only [code]null[/code] is guarded, and a freed object compares equal to [code]null[/code], so the chain is skipped and the result is [code]null[/code] for a freed object as well (use [method @GlobalScope.is_instance_valid] to check whether an object can still be used — it is [code]false[/code] for both a freed object and [code]null[/code]; to tell a freed object apart from [code]null[/code], check [code]typeof(value) == TYPE_OBJECT[/code]). Safe navigation cannot be the target of an assignment.
 		[codeblock]
 		var label = get_node_or_null("Label")
 		print(label?.text) # Prints null or the text; never errors on null.
@@ -23,7 +23,28 @@
 		[b]Null coalescing operator[/b]
 		[code]a ?? b[/code] yields [code]a[/code] unless it is [code]null[/code], in which case it yields [code]b[/code]. The left operand is evaluated exactly once and [code]b[/code] is only evaluated when [code]a[/code] is [code]null[/code]. The operator binds tighter than [code]or[/code] but looser than [code]and[/code]; parenthesize mixed expressions for clarity. It combines with safe navigation and nullable types: [code]a?.b ?? fallback[/code].
 		[b]Nullable types[/b]
-		A type hint may end with [code]?[/code] to allow [code]null[/code]: [code]var target: Node? = null[/code], [code]func find(name: String) -> Node?[/code]. A [code]null[/code] value can only be assigned to a nullable type, and a nullable value cannot be assigned to a plain type without a guard (use [code]if x != null:[/code] or [code]??[/code]). Code that does not use [code]?[/code] keeps its previous behavior. Plain value types such as [code skip-lint]int[/code] can be made nullable with [code skip-lint]int?[/code]; [code skip-lint]Variant?[/code] is the same as [code skip-lint]Variant[/code]. Collection element types cannot be nullable yet.
+		A type hint may end with [code]?[/code] to allow [code]null[/code]: [code]var target: Node? = null[/code], [code]func find(name: String) -&gt; Node?[/code]. Assigning a nullable value to a plain type is an error, and the check is not flow-sensitive: testing with [code]if x != null:[/code] does not lift it. Fold a nullable value into a plain type with [code]??[/code] and a non-null fallback instead. The [code]null[/code] literal itself is exempt: it can still be assigned to any object type ([code]var n: Node = null[/code]), so code that does not use [code]?[/code] keeps its previous behavior. Plain value types such as [code skip-lint]int[/code] can be made nullable with [code skip-lint]int?[/code]; [code skip-lint]Variant?[/code] is the same as [code skip-lint]Variant[/code]. Collection element types cannot be nullable yet.
+		[b]Traits[/b]
+		A [code]trait[/code] is a reusable bundle of members that classes include with the [code]uses[/code] keyword. A trait holds members like a class does — variables, constants, functions, signals and enums — but not inner classes or other traits, and using the same trait more than once in one class is an error. Writing [code]trait Name[/code] on its own, without a body, declares that the script file itself is the trait, in the style of [code]class_name[/code]: only one trait can describe a file, it must be written at the file's top level, and it is identified by the file rather than by the head class's name.
+		[codeblock]
+		trait Damageable:
+			var health: int = 100
+
+			func take_damage(amount: int) -&gt; void:
+				health -= amount
+
+
+		class Player extends Node:
+			uses Damageable
+
+			# The class's own version takes precedence over the trait's.
+			func take_damage(amount: int) -&gt; void:
+				health -= amount * 2
+		[/codeblock]
+		[b]Copying, not inheriting:[/b] when a class uses a trait, the trait's members are copied into that class, so every class that uses the trait keeps its own state. A trait is not in the inheritance chain: it has no parent and no children of its own, and using it in [code]extends[/code], as a type hint, in an [code]as[/code] cast or in a typed container is an error. A member declared on the class itself wins over the trait's member, and a variable the trait provides is not copied when one of the class's base classes already has a variable with that name — the inherited variable is used instead and a [code]SHADOWED_TRAIT_MEMBER[/code] warning points at the [code]uses[/code] statement. A trait may itself use other traits, whose members are copied on transitively. A trait has no instance of its own: call its functions on an instance of a class that uses it, not through the trait's name.
+		[b]Across files:[/b] a trait declared at the top level of a script is known to the whole project, and [code]uses[/code] records the trait's file as a dependency of the using script, so the declaring file is loaded and parsed first wherever the script is used, including in exported projects. A trait declared inside an inner class is only reachable from that file, written with dots as [code]uses Inner.SomeTrait[/code].
+		[b]Type tests:[/b] [code]value is SomeTrait[/code] answers whether the class of [code]value[/code] took that trait, directly or through a base class — not through traits that one of its traits uses. Traits are identified by their declaration (the file and any inner class path), so two traits that share a name stay distinct. The answer for a constant instance is settled while the script is analyzed; everything else asks the value's script at runtime, and a [code]null[/code] value, a freed instance or the class object itself answers as it does for [code]is SomeClass[/code].
+		[b]v1 limitations:[/b] a block-form trait's body is analyzed on its own, as if the trait extended [RefCounted]: a trait cannot use [code]extends[/code], so base class APIs such as [method Node.get_node], [code]@onready[/code] variables and members of the classes that use the trait are not available inside the body — declare a file-level trait in a script that extends the base you need instead. In a class that uses a trait, the class's own member initializers cannot rely on the trait's variables: the trait's members are added after the class's own, so an initializer that reads one sees the type's default value rather than the trait's.
 		[b]Typed signal parameters[/b]
 		Signal parameters accept type hints: [code]signal hit(dmg: int, pos: Vector2)[/code]. Emitting with the wrong count or type is a compile-time error for [code]hit.emit(...)[/code] and for [code]emit_signal("hit", ...)[/code] with a literal name; a dynamic signal name is not checked at all. Connected callbacks must accept every signal argument; trailing parameters may be omitted only when they have default values, and callbacks may not declare more parameters than the signal provides.
 		[codeblock]
@@ -326,19 +347,6 @@
 		</constant>
 	</constants>
 	<annotations>
-		<annotation name="@observable">
-			<return type="void" />
-			<param index="0" name="signal" type="String" default="&quot;&quot;" />
-			<description>
-				Marks a variable as observable. Without arguments, a [code]&lt;property&gt;_changed(new_value)[/code] signal is generated automatically. Alternatively, pass the name of an already declared signal: a 0-parameter signal is emitted with no arguments, a 1-parameter signal receives the new value, and a 2-parameter signal receives the old and the new value. Several properties may reference the same signal for a batch entry point.
-				The signal is emitted after assigning a value that compares unequal with [code]==[/code] (containers are compared by content). The initializer does not emit because member initialization writes the member directly; an explicit assignment in [code]_init()[/code] does emit. In-place container changes such as [code]self.arr.append(x)[/code] are not observed; reassign the container to trigger the signal. The variable must not declare its own setter.
-				[codeblock]
-				signal damaged(old_hp, new_hp)
-				@observable("damaged")
-				var hp := 10
-				[/codeblock]
-			</description>
-		</annotation>
 		<annotation name="@abstract">
 			<return type="void" />
 			<description>
@@ -816,6 +824,19 @@
 				[b]Note:[/b] Only the script can have a custom icon. Inner classes are not supported.
 				[b]Note:[/b] As annotations describe their subject, the [annotation @icon] annotation must be placed before the class definition and inheritance.
 				[b]Note:[/b] Unlike most other annotations, the argument of the [annotation @icon] annotation must be a string literal (constant expressions are not supported).
+			</description>
+		</annotation>
+		<annotation name="@observable">
+			<return type="void" />
+			<param index="0" name="signal" type="String" default="&quot;&quot;" />
+			<description>
+				Marks a variable as observable. Without arguments, a [code]&lt;property&gt;_changed(new_value)[/code] signal is generated automatically. Alternatively, pass the name of an already declared signal: a 0-parameter signal is emitted with no arguments, a 1-parameter signal receives the new value, and a 2-parameter signal receives the old and the new value. Several properties may reference the same signal for a batch entry point.
+				The signal is emitted after assigning a value that compares unequal with [code]==[/code] (containers are compared by content). The initializer does not emit because member initialization writes the member directly; an explicit assignment in [code]_init()[/code] does emit. In-place container changes such as [code]self.arr.append(x)[/code] are not observed; reassign the container to trigger the signal. The variable must not declare its own setter.
+				[codeblock]
+				signal damaged(old_hp, new_hp)
+				@observable("damaged")
+				var hp := 10
+				[/codeblock]
 			</description>
 		</annotation>
 		<annotation name="@onready">

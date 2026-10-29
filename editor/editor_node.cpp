@@ -4627,6 +4627,13 @@ void EditorNode::set_addon_plugin_enabled(const String &p_addon, bool p_enabled,
 	ERR_FAIL_COND(!p_enabled && !addon_name_to_plugin.has(addon_path));
 
 	if (!p_enabled) {
+		if (is_global_addon_path(addon_path)) {
+			// Unloading the instance is not enough for global addons: their name
+			// must also leave "editor/plugins/global_enabled" or the checkbox in
+			// the Plugins settings echoes the stale list and bounces back, and a
+			// repeated toggle fails on the ERR_FAIL_COND above.
+			_remove_plugin_from_enabled(addon_path);
+		}
 		EditorPlugin *addon = addon_name_to_plugin[addon_path];
 		remove_editor_plugin(addon, p_config_changed);
 		memdelete(addon);

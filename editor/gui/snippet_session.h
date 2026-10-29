@@ -93,9 +93,14 @@ public:
 
 	// Arms a candidate snippet: when the text right before the caret becomes
 	// p_expanded_text (i.e. the completion option carrying it was accepted),
-	// a session starts automatically. Used by completion flows; several
-	// candidates can be armed at once.
+	// a session starts automatically. Used by completion flows; every candidate
+	// of one completion request can be armed at once, none is dropped.
 	void arm(const String &p_expanded_text, const Vector<SnippetTabStop> &p_stops);
+
+	// Forgets the armed candidates without touching an active session.
+	// Completion requests re-send their whole candidate table, so they clear
+	// the previous one before arming (audit H8/S-F4).
+	void clear_pending();
 
 	// Tab stops travel through CompletionOption.default_value.
 	static Variant encode_stops(const Vector<SnippetTabStop> &p_stops);

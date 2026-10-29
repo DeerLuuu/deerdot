@@ -51,10 +51,17 @@ private:
 	// When set, the next `parse_expression()` call won't re-add parentheses around a grouped
 	// simple expression (used for assignment values, where explicit parentheses are redundant).
 	bool skip_grouping = false;
+	// Fail-closed switch: set when the syntax tree contains something this formatter cannot
+	// reproduce faithfully. `format()` then returns FAILED so callers (the script editor's
+	// "Format Code" and format-on-save) keep the original text instead of silently replacing
+	// it with a lossy rewrite.
+	bool unsupported_ast = false;
 
 private:
 	static bool node_has_comments(const GDP::Node *p_node);
 	static bool children_have_comments(const GDP::Node *p_parent, bool p_recursive = true);
+
+	void mark_unsupported(const String &p_reason);
 
 	static int get_operation_priority(const GDP::BinaryOpNode::OpType p_op_type) {
 		switch (p_op_type) {
@@ -136,6 +143,7 @@ private:
 
 	String parse_class(const GDP::ClassNode *p_node, int p_indent_level = 0);
 	String parse_class_variable(const GDP::ClassNode *p_node, int p_indent_level, int p_member_index);
+	String parse_uses(const GDP::UsesNode *p_node, int p_indent_level);
 
 	String parse_expression(const GDP::ExpressionNode *p_node, int p_indent_level = 0, BreakType p_break_type = NONE);
 	String parse_suite(const GDP::SuiteNode *p_node, int p_indent_level = 0);

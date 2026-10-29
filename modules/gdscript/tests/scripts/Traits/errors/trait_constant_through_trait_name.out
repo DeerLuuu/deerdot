@@ -1,0 +1,2 @@
+GDTEST_ANALYZER_ERROR
+>> ERROR at line 10: Cannot access the member "K" of trait "T" directly because a trait has no instance of its own. Use it on a class that uses this trait.

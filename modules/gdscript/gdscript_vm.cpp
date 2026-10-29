@@ -2386,6 +2386,13 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				GD_ERR_BREAK(_code_ptr[ip + 2] < 0 || _code_ptr[ip + 2] >= _builtin_methods_count);
 				Variant::ValidatedBuiltInMethod method = _builtin_methods_ptr[_code_ptr[ip + 2]];
+				if (method == nullptr) {
+					// Should never happen: the bytecode generator refuses to write
+					// a null validated method. Fail with a script error instead of
+					// dereferencing a null function pointer.
+					err_text = "Internal error: null built-in method in validated call.";
+					OPCODE_BREAK;
+				}
 				Variant **argptrs = instruction_args;
 
 				GET_INSTRUCTION_ARG(ret, argc + 1);
@@ -3959,6 +3966,10 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				if (object) {
 					ScriptInstance *script_instance = object->get_script_instance();
 					Script *script_ptr = script_instance != nullptr ? script_instance->get_script() : nullptr;
+					// Traits are identified by their fully-qualified name
+					// (res://path.gd::Inner::T), not by the short name: two traits of the
+					// same name in different files or inner classes must not answer for
+					// each other.
 					const StringName trait = *trait_name;
 					while (script_ptr) {
 						GDScript *gdscript = Object::cast_to<GDScript>(script_ptr);

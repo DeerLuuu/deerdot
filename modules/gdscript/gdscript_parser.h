@@ -1526,6 +1526,11 @@ private:
 	bool can_continue = false;
 	List<bool> multiline_stack;
 	HashMap<String, Ref<GDScriptParserRef>> depended_parsers;
+	// Names of the traits this script uses and that may be declared in another
+	// script. get_dependencies() resolves them to declaration paths on demand, so
+	// "uses" becomes a script dependency: exports pack the declaring file, and the
+	// loader parses it before analyzing this script.
+	LocalVector<StringName> trait_dependencies;
 
 	ClassNode *head = nullptr;
 	Node *list = nullptr;
@@ -1757,6 +1762,7 @@ private:
 	bool static_unload_annotation(AnnotationNode *p_annotation, Node *p_target, ClassNode *p_class);
 	bool abstract_annotation(AnnotationNode *p_annotation, Node *p_target, ClassNode *p_class);
 	bool onready_annotation(AnnotationNode *p_annotation, Node *p_target, ClassNode *p_class);
+	bool observable_annotation(AnnotationNode *p_annotation, Node *p_target, ClassNode *p_class);
 	template <PropertyHint t_hint, Variant::Type t_type>
 	bool export_annotations(AnnotationNode *p_annotation, Node *p_target, ClassNode *p_class);
 	bool _export_annotations(AnnotationNode *p_annotation, Node *p_target, ClassNode *p_class, PropertyHint p_hint, Variant::Type p_type);
@@ -1845,10 +1851,22 @@ public:
 	bool annotation_exists(const String &p_annotation_name) const;
 
 	const List<ParserError> &get_errors() const { return errors; }
-	const List<String> get_dependencies() const {
-		// TODO: Keep track of deps.
-		return List<String>();
-	}
+	// Paths of the scripts declaring the traits this script uses (empty when a
+	// "uses" names a trait of this same script or an inner class). Used by
+	// ResourceFormatLoaderGDScript::get_dependencies() and GDScriptCache to make
+	// cross-file traits independent of the loading order.
+	const List<String> get_dependencies() const;
+	// Whether two paths name the same script file. They may be spelled differently:
+	// the project scan registers res:// paths while a script can be parsed with an
+	// absolute path, and exported scripts may be stored as .gdc.
+	static bool are_same_script_file(const String &p_a, const String &p_b);
+	// Keeps a parser of a dependency alive for later resolution without making it a
+	// compile dependency of this script.
+	void keep_depended_parser(const String &p_path, const Ref<GDScriptParserRef> &p_ref);
+	// Whether this script declares a trait at its top level. Such a script is used at
+	// analysis time (the classes that use the trait copy its members), so it does not
+	// have to be compiled as a dependency of those classes.
+	bool declares_global_trait() const;
 
 #ifdef DEBUG_ENABLED
 	static void update_project_settings();

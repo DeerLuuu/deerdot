@@ -1,0 +1,9 @@
+GDTEST_OK
+true
+{ "name": &"observable", "args": ["hp_changed"], "named": {  } }
+true
+{ "name": &"observable", "args": [], "named": {  } }
+1
+observable["hp_changed"]
+false
+["automatic", "hp"]

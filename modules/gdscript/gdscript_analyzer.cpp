@@ -753,6 +753,14 @@ Error GDScriptAnalyzer::resolve_class_uses(GDScriptParser::ClassNode *p_class, c
 		GDScriptParser::ClassNode *found = parser->find_class(uses->fqtn.replace(".", "::"));
 		bool resolved_globally = false;
 		if (found == nullptr && !uses->fqtn.contains(".")) {
+			// The name is a global trait of another file. When two files declare
+			// the same name, which declaration is used must not depend on which
+			// one was parsed first: report the ambiguity (the registry keeps the
+			// smallest path, so the answer below is deterministic).
+			const String conflict_path = GDScriptLanguage::get_global_trait_conflict_path(uses->fqtn);
+			if (!conflict_path.is_empty()) {
+				push_error(vformat(R"(Trait "%s" is declared in more than one file: "%s" and "%s". Trait names are global, so rename one of them.)", uses->fqtn, GDScriptLanguage::get_global_trait_path(uses->fqtn).get_file(), conflict_path.get_file()), uses);
+			}
 			found = get_global_trait(parser, uses->fqtn);
 			resolved_globally = found != nullptr;
 		}
@@ -844,6 +852,29 @@ Error GDScriptAnalyzer::resolve_class_uses(GDScriptParser::ClassNode *p_class, c
 					parser->push_warning(uses, GDScriptWarning::SHADOWED_TRAIT_MEMBER, member_name, uses->fqtn);
 					continue;
 				}
+			}
+
+			// The class needs the same generated initialization the trait asked for:
+			// the compiler only emits `@implicit_ready()` when `onready_used` is set
+			// and the static initializer when `has_static_data` is set, and both flags
+			// live on the class rather than on the copied members.
+			switch (member.type) {
+				case GDScriptParser::ClassNode::Member::VARIABLE: {
+					if (member.variable->onready) {
+						p_class->onready_used = true;
+					}
+					if (member.variable->is_static) {
+						p_class->has_static_data = true;
+					}
+				} break;
+				case GDScriptParser::ClassNode::Member::FUNCTION: {
+					if (member.function->is_static && member.function->identifier != nullptr &&
+							member.function->identifier->name == GDScriptLanguage::get_singleton()->strings._static_init) {
+						p_class->has_static_data = true;
+					}
+				} break;
+				default:
+					break;
 			}
 
 			GDScriptParser::ClassNode::Member copied = member;
@@ -1605,6 +1636,15 @@ void GDScriptAnalyzer::inject_observable_members(GDScriptParser::ClassNode *p_cl
 			}
 		}
 		if (observable == nullptr) {
+			continue;
+		}
+
+		if (!member.trait_origin.is_empty()) {
+			// This member was copied from a trait. The trait's own interface
+			// injection already made it observable: it generated the setter and
+			// the signal, and the signal was copied along with the member. Doing
+			// it again here would take the generated setter for a user-written
+			// one and report "already has a setter" (audit T08/L2).
 			continue;
 		}
 
@@ -3274,12 +3314,26 @@ void GDScriptAnalyzer::reduce_expression(GDScriptParser::ExpressionNode *p_expre
 			}
 			if (chain_base != nullptr) {
 				chain_base->type_constraint = safe->base->type_constraint;
+				// Propagate the value together with the constness: the placeholder
+				// stands for the base at this point of the chain, and downstream
+				// constant folding reads `reduced_value`. Without it the
+				// placeholder's default null value was folded into the bytecode as
+				// the chain's base, which crashed the VM on the validated built-in
+				// call opcode.
 				chain_base->is_constant = safe->base->is_constant;
+				chain_base->reduced_value = safe->base->reduced_value;
 			}
 			reduce_expression(safe->chain);
 			safe->type_constraint = safe->chain->type_constraint;
 			safe->type_constraint.is_nullable = true;
 			safe->is_constant = safe->chain->is_constant;
+			if (safe->is_constant) {
+				// The chain can only fold to a constant when the base is a
+				// non-null constant, in which case `base?.chain` folds to the same
+				// value. The value must travel with the flag: the compiler folds
+				// constant expressions from `reduced_value` alone.
+				safe->reduced_value = safe->chain->reduced_value;
+			}
 		} break;
 		case GDScriptParser::Node::PLACEHOLDER:
 			// Type is provided by the enclosing SAFE_NAVIGATION.
@@ -4439,6 +4493,15 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			reduce_expression(subscript->base);
 			base_type = subscript->base->type_constraint;
 			is_self = subscript->base->type == GDScriptParser::Node::SELF;
+		}
+
+		if (base_type.kind == GDScriptParser::DataType::TRAIT && base_type.is_meta_type) {
+			// A trait has no runtime instance of its own, so its functions cannot
+			// be called through the trait name; they live on the classes that use
+			// the trait. See the Traits section in doc_classes/@GDScript.xml.
+			push_error(vformat(R"*(Cannot call the function "%s()" of trait "%s" directly because a trait has no instance of its own. Call it on a class that uses this trait.)*", p_call->function_name, type_from_metatype(base_type).to_string()), p_call);
+			p_call->type_constraint = call_type;
+			return;
 		}
 
 #ifdef DEBUG_ENABLED
@@ -5673,6 +5736,16 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 		GDScriptParser::DataType base_type = p_subscript->base->type_constraint;
 		bool valid = false;
 
+		if (base_type.kind == GDScriptParser::DataType::TRAIT && base_type.is_meta_type) {
+			// A trait is not a runtime value: its members are copied into every
+			// class that uses it, so there is nothing to read from the trait name
+			// itself. Rejecting it here also keeps the compiler from folding the
+			// trait name into a null "class" base.
+			push_error(vformat(R"(Cannot access the member "%s" of trait "%s" directly because a trait has no instance of its own. Use it on a class that uses this trait.)", p_subscript->attribute->name, type_from_metatype(base_type).to_string()), p_subscript);
+			p_subscript->type_constraint.kind = GDScriptParser::DataType::VARIANT;
+			return;
+		}
+
 		// If the base is a metatype, use the analyzer instead.
 		if (p_subscript->base->is_constant && !base_type.is_meta_type) {
 			// GH-92534. If the base is a GDScript, use the analyzer instead.
@@ -6080,6 +6153,57 @@ static String _name_of_type_test(const GDScriptParser::TypeNode *p_type) {
 	return name;
 }
 
+// Resolves the name written in a type test to the fully-qualified name of the
+// trait it names, which is what "is" compares and what the compiled script
+// stores. The name may be a bare trait of the current scope, a dotted
+// "Inner.Trait" path into an inner class, or a globally registered trait of
+// another file. p_current_class is the parser's current class: that field is
+// private, and only GDScriptAnalyzer members can read it, so the caller passes
+// it in. r_conflict receives the other declaring file when the name is a
+// global trait declared by more than one file.
+static String _trait_fqcn_from_name(const GDScriptParser *p_parser, const GDScriptParser::ClassNode *p_current_class, const String &p_name, String *r_conflict) {
+	if (p_name.contains(".")) {
+		GDScriptParser::ClassNode *found = p_parser->find_class(p_name.replace(".", "::"));
+		if (found != nullptr && found->type == GDScriptParser::Node::TRAIT) {
+			return found->fqcn;
+		}
+		return String();
+	}
+
+	// A bare name first means what the expression can actually name: the current
+	// class, its outer classes and their base classes.
+	const GDScriptParser::ClassNode *scope = p_current_class != nullptr ? p_current_class : p_parser->get_tree();
+	for (const GDScriptParser::ClassNode *cls = scope; cls != nullptr; cls = cls->outer) {
+		for (const GDScriptParser::ClassNode *look = cls; look != nullptr; look = look->base_type.class_type) {
+			if (look->identifier != nullptr && look->identifier->name == p_name) {
+				return look->type == GDScriptParser::Node::TRAIT ? look->fqcn : String();
+			}
+			if (look->has_member(p_name)) {
+				const GDScriptParser::ClassNode::Member member = look->get_member(p_name);
+				if (member.type == GDScriptParser::ClassNode::Member::TRAIT && member.m_class != nullptr) {
+					return member.m_class->fqcn;
+				}
+				return String();
+			}
+		}
+	}
+
+	// Otherwise it is a trait declared at the top level of another file, known
+	// through the global registry. The declaration that is used is the one the
+	// registry keeps, so this identity and the one "uses" compiles with agree.
+	if (GDScriptLanguage::has_global_trait(p_name)) {
+		const String path = GDScriptLanguage::get_global_trait_path(p_name);
+		if (!path.is_empty()) {
+			if (r_conflict != nullptr) {
+				*r_conflict = GDScriptLanguage::get_global_trait_conflict_path(p_name);
+			}
+			return GDScript::canonicalize_path(path) + "::" + p_name;
+		}
+	}
+
+	return String();
+}
+
 void GDScriptAnalyzer::reduce_type_test(GDScriptParser::TypeTestNode *p_type_test) {
 	GDScriptParser::DataType result;
 	result.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
@@ -6091,33 +6215,44 @@ void GDScriptAnalyzer::reduce_type_test(GDScriptParser::TypeTestNode *p_type_tes
 		return;
 	}
 
-	// A trait is not a type, so `is SomeTrait` is not a checked cast. It is
+	// A trait is not a type, so a type test on it is not a checked cast. It is
 	// still a fair question, and it is answered here: whether the class of the
 	// operand took that trait.
-	// `is Inner.Trait` names the trait the way `uses` does, while a trait is
-	// identified by its own name in `traits_fqtn` and in the compiled script,
-	// so keep both forms: the written one for the visibility check (it may point
-	// into an inner class) and the normalized one for comparisons.
+	// The identity of a trait is its fully-qualified name
+	// (res://path.gd::Inner::T), never the short name: two traits of the same
+	// name in different files or inner classes must not answer for each other.
+	// The written form (T, or Inner.T) is only how the user names it.
 	const String written_trait_name = _name_of_type_test(p_type_test->test_type);
-	const String trait_name = trait_name_from_fqcn(written_trait_name);
-	if (!trait_name.is_empty() && may_name_trait(written_trait_name)) {
+	if (!written_trait_name.is_empty() && may_name_trait(written_trait_name)) {
+		String trait_conflict_path;
+		const String trait_fqcn = _trait_fqcn_from_name(parser, parser->current_class, written_trait_name, &trait_conflict_path);
+		if (trait_fqcn.is_empty()) {
+			// Known to name a trait, but no declaration was found for it: report
+			// it instead of answering a silently wrong false at runtime.
+			push_error(vformat(R"(Cannot resolve the trait "%s" to its declaration. Rename it or remove that name from this scope.)", written_trait_name), p_type_test->test_type);
+			return;
+		}
+		if (!trait_conflict_path.is_empty()) {
+			push_error(vformat(R"(Trait "%s" is declared in more than one file: "%s" and "%s". Trait names are global, so rename one of them.)", written_trait_name, GDScriptLanguage::get_global_trait_path(written_trait_name).get_file(), trait_conflict_path.get_file()), p_type_test->test_type);
+		}
+
 		reduce_expression(p_type_test->operand);
 
-		// A class object is not an instance of anything: `is SomeClass` rejects
-		// it as a type test, and asking whether it took a trait is just as
-		// meaningless. It used to be answered `true` from the static type.
+		// A class object is not an instance of anything: a type test on a class
+		// rejects it, and asking whether it took a trait is just as
+		// meaningless. It used to be answered true from the static type.
 		if (p_type_test->operand->type_constraint.is_meta_type) {
 			push_error(vformat(R"(Expression is of type "%s" so it can't be of type "%s".)", p_type_test->operand->type_constraint.to_string(), written_trait_name), p_type_test->operand);
 			return;
 		}
 
 		// When the operand's own class is known to take the trait, the answer is
-		// already settled: `true` costs nothing at runtime.
+		// already settled: true costs nothing at runtime.
 		bool took_trait = false;
 		const GDScriptParser::ClassNode *cls = p_type_test->operand->type_constraint.class_type;
 		while (cls != nullptr && !took_trait) {
-			for (const String &trait_fqcn : cls->traits_fqtn) {
-				if (trait_name_from_fqcn(trait_fqcn) == trait_name) {
+			for (const String &class_trait_fqcn : cls->traits_fqtn) {
+				if (class_trait_fqcn == trait_fqcn) {
 					took_trait = true;
 					break;
 				}
@@ -6127,15 +6262,16 @@ void GDScriptAnalyzer::reduce_type_test(GDScriptParser::TypeTestNode *p_type_tes
 
 		if (!took_trait) {
 			Ref<GDScript> script = p_type_test->operand->type_constraint.script_type;
-			took_trait = script.is_valid() && script->has_trait(trait_name);
+			took_trait = script.is_valid() && script->has_trait(trait_fqcn);
 		}
 
 		if (took_trait) {
 			// The static type says the class of the operand took the trait, but
 			// that only settles the answer for a known, live instance. A null
-			// value and a freed instance must answer exactly like `is SomeClass`
-			// does (false and a "previously freed" error, not true): those go to
-			// the VM, which asks the value's script with OPCODE_TYPE_TEST_TRAIT.
+			// value and a freed instance must answer exactly like a type test on
+			// a class does (false and a "previously freed" error, not true):
+			// those go to the VM, which asks the value's script with
+			// OPCODE_TYPE_TEST_TRAIT.
 			const bool constant_instance = p_type_test->operand->is_constant &&
 					!p_type_test->operand->type_constraint.is_meta_type &&
 					p_type_test->operand->reduced_value.get_type() == Variant::OBJECT &&
@@ -6146,15 +6282,15 @@ void GDScriptAnalyzer::reduce_type_test(GDScriptParser::TypeTestNode *p_type_tes
 				return;
 			}
 
-			p_type_test->runtime_trait_name = trait_name;
+			p_type_test->runtime_trait_name = trait_fqcn;
 			return;
 		}
 
 		// Otherwise the answer depends on the runtime object, not on the static
-		// type: `var n: Node = Uses.new()` must be `true`, and a base class or
-		// `Variant` static type says nothing about the traits of the actual
-		// instance. Ask the VM instead of folding to `false`.
-		p_type_test->runtime_trait_name = trait_name;
+		// type: a Node-typed value holding a class that took the trait must be
+		// true, and a base class or Variant static type says nothing about the
+		// traits of the actual instance. Ask the VM instead of folding to false.
+		p_type_test->runtime_trait_name = trait_fqcn;
 		return;
 	}
 

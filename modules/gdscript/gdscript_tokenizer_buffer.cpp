@@ -65,6 +65,19 @@ int GDScriptTokenizerBuffer::_token_to_binary(const Token &p_token, Vector<uint8
 			}
 			token_type |= constant_pos << TOKEN_BITS;
 		} break;
+		case GDScriptTokenizer::Token::COMMENT: {
+			// Comment tokens are part of the token stream the parser consumes, so their text
+			// has to be serialized too. The string shares the constants map with literals.
+			const Variant comment = p_token.comment;
+			int comment_pos;
+			if (r_constants_map.has(comment)) {
+				comment_pos = r_constants_map[comment];
+			} else {
+				comment_pos = r_constants_map.size();
+				r_constants_map[comment] = comment_pos;
+			}
+			token_type |= comment_pos << TOKEN_BITS;
+		} break;
 		default:
 			break;
 	}
@@ -117,6 +130,11 @@ GDScriptTokenizer::Token GDScriptTokenizerBuffer::_binary_to_token(const uint8_t
 				return error;
 			}
 			token.literal = identifiers[identifier_pos];
+			if (token.type == Token::IDENTIFIER) {
+				// The parser reports the token source for identifiers (e.g. "Unexpected
+				// identifier ... in class body."), so restore it from the name.
+				token.source = String(token.literal);
+			}
 		} break;
 		case GDScriptTokenizer::Token::ERROR:
 		case GDScriptTokenizer::Token::LITERAL:
@@ -130,6 +148,17 @@ GDScriptTokenizer::Token GDScriptTokenizerBuffer::_binary_to_token(const uint8_t
 				return error;
 			}
 			token.literal = constants[constant_pos];
+		} break;
+		case GDScriptTokenizer::Token::COMMENT: {
+			// Get the comment text from the constants map.
+			int comment_pos = token_type >> TOKEN_BITS;
+			if (unlikely(comment_pos >= constants.size())) {
+				Token error;
+				error.type = Token::ERROR;
+				error.literal = "Comment index out of bounds.";
+				return error;
+			}
+			token.comment = constants[comment_pos];
 		} break;
 		default:
 			break;
@@ -217,6 +246,15 @@ Error GDScriptTokenizerBuffer::set_code_buffer(const Vector<uint8_t> &p_buffer) 
 		token_columns[token_index] = column;
 	}
 
+	// The serializer stores the line the text tokenizer ends on as an extra entry keyed by
+	// the token count, so the synthetic tokens at the end of the stream can use the same
+	// positions the text tokenizer would.
+	if (token_lines.has((int)token_count)) {
+		final_line = token_lines[(int)token_count];
+		token_lines.erase((int)token_count);
+		token_columns.erase((int)token_count);
+	}
+
 	tokens.resize(token_count);
 	for (uint32_t i = 0; i < token_count; i++) {
 		int token_len = 5;
@@ -243,25 +281,49 @@ Vector<uint8_t> GDScriptTokenizerBuffer::parse_code_string(const String &p_code,
 	HashMap<uint32_t, uint32_t> token_lines;
 	HashMap<uint32_t, uint32_t> token_columns;
 
+	// The text parser forces a trailing newline before tokenizing (see GDScriptParser::parse()),
+	// so do the same here to keep the line numbers at the end of the stream consistent.
+	String code = p_code;
+	if (!code.is_empty() && !code.ends_with("\n")) {
+		code += "\n";
+	}
+
 	GDScriptTokenizerText tokenizer;
-	tokenizer.set_source_code(p_code);
+	tokenizer.set_source_code(code);
 	tokenizer.set_multiline_mode(true); // Ignore whitespace tokens.
 	Token current = tokenizer.scan();
 	int token_pos = 0;
 	int last_token_line = 0;
 	int token_counter = 0;
+	// Column of the last line that starts with an actual token. Comment-only lines do not
+	// affect indentation in the text tokenizer, so they must inherit this column instead of
+	// their own, otherwise the buffer tokenizer would rebuild spurious indentation from them.
+	uint32_t last_code_line_column = 1;
 
 	while (current.type != Token::TK_EOF) {
 		int token_len = _token_to_binary(current, token_buffer, token_pos, identifier_map, constant_map);
 		token_pos += token_len;
 		if (token_counter > 0 && current.start_line > last_token_line) {
 			token_lines[token_counter] = current.start_line;
-			token_columns[token_counter] = current.start_column;
+			if (current.type == Token::COMMENT) {
+				token_columns[token_counter] = last_code_line_column;
+			} else {
+				last_code_line_column = current.start_column;
+				token_columns[token_counter] = current.start_column;
+			}
 		}
 		last_token_line = current.end_line;
 
 		current = tokenizer.scan();
 		token_counter++;
+	}
+
+	// Store the line the text tokenizer ends on as an extra entry keyed by the token count.
+	// The buffer tokenizer uses it for the synthetic tokens at the end of the stream. Both
+	// tables must have the same amount of entries since the format stores a single count.
+	if (current.start_line > 0) {
+		token_lines[token_counter] = current.start_line;
+		token_columns[token_counter] = 1;
 	}
 
 	// Reverse maps.
@@ -439,6 +501,11 @@ GDScriptTokenizer::Token GDScriptTokenizerBuffer::scan() {
 	}
 
 	if (current >= tokens.size()) {
+		if (final_line >= 0) {
+			// Past the end of the token stream the text tokenizer has already consumed all
+			// newlines, so the synthetic dedents and EOF belong to the final line of the file.
+			current_line = final_line;
+		}
 		if (!indent_stack.is_empty()) {
 			pending_indents -= indent_stack.size();
 			indent_stack.clear();
@@ -489,4 +556,36 @@ GDScriptTokenizer::Token GDScriptTokenizerBuffer::scan() {
 
 	Token token = tokens[current++];
 	return token;
+}
+
+GDScriptTokenizer::Token GDScriptTokenizerBuffer::peek(int p_offset) {
+	if (p_offset < 0) {
+		return GDScriptTokenizer::Token();
+	}
+
+	// Peeking must neither consume tokens nor change the replayed indentation state. Keep
+	// a copy of the replay state and restore it afterwards, the same way the text tokenizer
+	// pushes and pops its state around the lookahead.
+	const int saved_current = current;
+	const uint32_t saved_current_line = current_line;
+	// List's copy constructor is explicit, so this must be direct-initialization.
+	const List<int> saved_indent_stack(indent_stack);
+	const int saved_pending_indents = pending_indents;
+	const bool saved_last_token_was_newline = last_token_was_newline;
+
+	GDScriptTokenizer::Token peek_token;
+	for (int i = 0; i < p_offset + 1; i++) {
+		peek_token = scan();
+		if (peek_token.type == GDScriptTokenizer::Token::EMPTY) {
+			break;
+		}
+	}
+
+	current = saved_current;
+	current_line = saved_current_line;
+	indent_stack = saved_indent_stack;
+	pending_indents = saved_pending_indents;
+	last_token_was_newline = saved_last_token_was_newline;
+
+	return peek_token;
 }

@@ -52,6 +52,7 @@
 #include "core/os/time.h"
 #include "editor/file_system/editor_paths.h"
 #include "editor/gdscript_docgen.h"
+#include "editor/gui/snippet_parser.h"
 #endif
 
 #ifdef TESTS_ENABLED
@@ -748,6 +749,15 @@ void GDScript::_restore_old_static_data() {
 
 #endif
 
+// Built-in annotations normally keep their own behavior and are not exposed as
+// metadata. "@observable" is the exception: it is registered as a built-in (so
+// completion, argument checking and the one-per-variable rule work), but it was
+// queryable metadata before that registration and must stay so, otherwise
+// has_annotation()/get_annotation() would silently stop reporting it.
+static bool _is_queryable_builtin_annotation(const StringName &p_name) {
+	return p_name == SNAME("@observable");
+}
+
 Error GDScript::reload(bool p_keep_state) {
 	if (reloading) {
 		return OK;
@@ -872,8 +882,8 @@ Error GDScript::reload(bool p_keep_state) {
 	auto add_annotations = [&](const GDScriptParser::Node *p_target, const String &p_symbol) {
 		Vector<CustomAnnotation> list;
 		for (const GDScriptParser::AnnotationNode *annotation : p_target->annotations) {
-			if (annotation->info != nullptr) {
-				continue; // Built-in annotations keep their own behavior.
+			if (annotation->info != nullptr && !_is_queryable_builtin_annotation(annotation->name)) {
+				continue; // Built-in annotations keep their own behavior; @observable is also metadata.
 			}
 			CustomAnnotation custom;
 			custom.name = String(annotation->name).trim_prefix("@");
@@ -3075,18 +3085,71 @@ void GDScriptLanguage::add_orphan_subclass(const String &p_qualified_name, const
 /* GLOBAL TRAITS */
 
 HashMap<StringName, String> GDScriptLanguage::global_trait_paths;
+HashMap<StringName, String> GDScriptLanguage::global_trait_conflicts;
+
+// Names whose ambiguity was already reported. The registry is written whenever
+// a declaring script is parsed or the project is scanned again, which must not
+// repeat the same warning; it is one warning per ambiguous name.
+static HashSet<StringName> global_trait_conflicts_reported;
+
+// The same declaration can be registered through different spellings of its
+// path: a script parsed by an absolute path and the same script found by the
+// project scan (res://...). Those are one declaration, not two, so conflicts
+// are compared on this normalized form.
+static String _trait_path_key(const String &p_path) {
+	ProjectSettings *settings = ProjectSettings::get_singleton();
+	return settings != nullptr ? settings->localize_path(p_path) : p_path;
+}
 
 void GDScriptLanguage::register_global_trait(const StringName &p_name, const String &p_path) {
-	// A trait that moved to another file replaces the old entry.
-	global_trait_paths[p_name] = p_path;
+	if (p_name == StringName() || p_path.is_empty()) {
+		return;
+	}
+
+	const String path = GDScript::canonicalize_path(p_path);
+	const String *existing_ptr = global_trait_paths.getptr(p_name);
+	if (existing_ptr == nullptr) {
+		global_trait_paths[p_name] = path;
+		return;
+	}
+	const String existing = *existing_ptr;
+	const String key = _trait_path_key(path);
+	const String existing_key = _trait_path_key(existing);
+	if (existing_key == key) {
+		// The same declaration, registered through another spelling of its path.
+		return;
+	}
+
+	// Two files declare a trait with the same name. Trait names are global, so
+	// uses/is have to pick one: keep the smallest path so the answer does not
+	// depend on which file was parsed (or scanned) first, and remember the other
+	// declaration for a diagnostic at the place that names it.
+	if (key < existing_key) {
+		global_trait_conflicts[p_name] = existing;
+		global_trait_paths[p_name] = path;
+	} else {
+		global_trait_conflicts[p_name] = path;
+	}
+
+	if (!global_trait_conflicts_reported.has(p_name)) {
+		global_trait_conflicts_reported.insert(p_name);
+		WARN_PRINT(vformat(R"(GDScript: Trait "%s" is declared in both "%s" and "%s". Trait names are global, so rename one of them; "%s" is used.)", p_name, global_trait_paths[p_name], global_trait_conflicts[p_name], global_trait_paths[p_name]));
+	}
 }
 
 void GDScriptLanguage::unregister_global_trait(const StringName &p_name) {
 	global_trait_paths.erase(p_name);
+	global_trait_conflicts.erase(p_name);
+	global_trait_conflicts_reported.erase(p_name);
 }
 
 String GDScriptLanguage::get_global_trait_path(const StringName &p_name) {
 	const String *path = global_trait_paths.getptr(p_name);
+	return path != nullptr ? *path : String();
+}
+
+String GDScriptLanguage::get_global_trait_conflict_path(const StringName &p_name) {
+	const String *path = global_trait_conflicts.getptr(p_name);
 	return path != nullptr ? *path : String();
 }
 
@@ -3238,6 +3301,18 @@ void GDScriptLanguage::_load_snippet_file(const String &p_path) {
 			}
 		} else {
 			body = snippet_data["body"];
+		}
+
+		// A body made only of tab stops ("$0", "${1:}") is not empty as written
+		// but expands to nothing: accepting such a snippet would insert no text
+		// (and used to reach CodeEdit::confirm_code_completion with an empty
+		// insert_text, audit B6/S-F2). Drop it here as well as at completion
+		// time, so it is never registered. Variables are not resolved at load
+		// time: only text that is missing without any substitution can be decided
+		// here, and the completion side re-checks what is left.
+		List<SnippetTabStop> expanded_stops;
+		if (SnippetParser::parse(body, HashMap<String, String>(), expanded_stops).is_empty()) {
+			continue;
 		}
 
 		String description = snippet_data.get("description", "");

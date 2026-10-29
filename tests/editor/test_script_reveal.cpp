@@ -28,9 +28,11 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include "core/object/callable_mp.h"
 #include "editor/gui/code_editor.h"
 #include "editor/settings/editor_settings.h"
 #include "editor/themes/editor_theme_manager.h"
+#include "scene/gui/control.h"
 #include "scene/main/scene_tree.h"
 #include "scene/resources/material.h"
 #include "scene/resources/shader.h"
@@ -85,6 +87,24 @@ TEST_CASE("[Editor][CodeEdit] Ghost reveal material lifecycle") {
 	editor->play_intro_reveal();
 	CHECK(editor->get_text_editor()->get_material().ptr() == reveal_material.ptr());
 
+	// The reveal must be timed by a CPU clock instead of shader TIME, which only
+	// advances on drawn frames and froze at t=0 in low-processor mode (audit
+	// UX-F1/F2).
+	CHECK(shader_code.contains("elapsed"));
+	CHECK_FALSE(shader_code.contains("start_time"));
+	CHECK_FALSE(shader_code.contains("TIME"));
+
+	// One processed frame with a known delta must advance the reveal, and the
+	// material must still be attached: the total is ~0.3 s, so 0.1 s is midway.
+	SceneTree::get_singleton()->process(0.05);
+	CHECK(editor->get_text_editor()->get_material().ptr() == reveal_material.ptr());
+	const double elapsed_first = reveal_material->get_shader_parameter("elapsed");
+	CHECK(elapsed_first > 0.0);
+	SceneTree::get_singleton()->process(0.05);
+	const double elapsed_second = reveal_material->get_shader_parameter("elapsed");
+	CHECK(elapsed_second > elapsed_first);
+	CHECK(editor->get_text_editor()->get_material().ptr() == reveal_material.ptr());
+
 	finish_animation();
 	CHECK(editor->get_text_editor()->get_material().ptr() == original.ptr());
 	CHECK_FALSE(editor->get_text_editor()->has_meta(SNAME("_intro_prev_material")));
@@ -112,6 +132,53 @@ TEST_CASE("[Editor][CodeEdit] Ghost reveal respects disabled UI animations") {
 	MessageQueue::get_singleton()->flush();
 	settings->set_setting("interface/theme/ui_animations", old_animations);
 	settings->set_setting("interface/theme/ui_animations_style", old_style);
+}
+
+TEST_CASE("[Editor][CodeEdit] Reveal runner drives the shader clock from processed frames") {
+	// Shared by the ghost reveal and the FileSystem stagger: the target is any
+	// CanvasItem with a ShaderMaterial that has an "elapsed" uniform.
+	Window *root = SceneTree::get_singleton()->get_root();
+
+	Control *target = memnew(Control);
+	root->add_child(target);
+
+	Ref<Shader> shader;
+	shader.instantiate();
+	shader->set_code("shader_type canvas_item;\nuniform float elapsed;\nvoid fragment() { COLOR.a = 1.0; }\n");
+	Ref<ShaderMaterial> material;
+	material.instantiate();
+	material->set_shader(shader);
+	target->set_material(material);
+
+	class FinishProbe : public Object {
+	public:
+		int count = 0;
+		void on_finished() { count++; }
+	};
+	FinishProbe probe;
+
+	EditorRevealRunner *runner = memnew(EditorRevealRunner);
+	root->add_child(runner);
+	runner->start(target, material, 0.12, callable_mp(&probe, &FinishProbe::on_finished));
+	CHECK((double)material->get_shader_parameter("elapsed") == 0.0);
+
+	// Processed frames advance the uniform; the callback has not fired yet.
+	SceneTree::get_singleton()->process(0.05);
+	const double elapsed_first = material->get_shader_parameter("elapsed");
+	CHECK(elapsed_first > 0.0);
+	CHECK(probe.count == 0);
+
+	SceneTree::get_singleton()->process(0.05);
+	const double elapsed_second = material->get_shader_parameter("elapsed");
+	CHECK(elapsed_second > elapsed_first);
+	CHECK(probe.count == 0);
+
+	// Past the duration the runner calls the finish callback exactly once and
+	// frees itself at the end of the frame.
+	SceneTree::get_singleton()->process(0.05);
+	CHECK(probe.count == 1);
+
+	memdelete(target);
 }
 
 } // namespace TestScriptReveal

@@ -1,0 +1,2 @@
+GDTEST_PARSER_ERROR
+Unknown annotation "@Observable": did you mean "@observable"? Custom annotations cannot shadow built-in names (case-insensitive).

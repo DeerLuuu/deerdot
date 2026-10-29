@@ -68,6 +68,46 @@ Error GDScriptFormat::format(const String &p_code, String &r_formatted_code) {
 	find_custom_newlines(p_code);
 
 	GDP::ClassNode *root = parser.get_tree();
+	if (root == nullptr) {
+		return FAILED;
+	}
+
+	// Standalone region annotations change parser state (they are applied by the
+	// parser) and are not kept in the syntax tree, so the formatter would silently
+	// drop them. Detect them on the token stream (a string or a comment that merely
+	// mentions the name is not an annotation token) and keep the original code.
+	// The same pass notes whether the source has comments: a script whose only
+	// content is comments has an empty tree, which would format to nothing.
+	bool has_comment = false;
+	{
+		GDScriptTokenizerText tokenizer;
+		tokenizer.set_source_code(p_code);
+		GDScriptTokenizer::Token token = tokenizer.scan();
+		while (token.type != GDScriptTokenizer::Token::TK_EOF) {
+			if (token.type == GDScriptTokenizer::Token::ANNOTATION) {
+				// The tokenizer stores the annotation name as a StringName in the literal.
+				// Comparing the literal Variant directly is ambiguous (Variant and
+				// StringName/String overloads), so compare the StringName identifiers.
+				const StringName annotation_name = token.get_identifier();
+				if (annotation_name == SNAME("@warning_ignore_start") || annotation_name == SNAME("@warning_ignore_restore")) {
+					mark_unsupported(vformat(R"(the "%s" annotation changes parser state and cannot be printed back.)", String(annotation_name)));
+					return FAILED;
+				}
+			} else if (token.type == GDScriptTokenizer::Token::COMMENT) {
+				has_comment = true;
+			}
+			token = tokenizer.scan();
+		}
+	}
+
+	// Comments are printed from the declarations they belong to, so a script without
+	// any declaration has no place to print them from: refuse instead of dropping them.
+	const bool has_declaration = root->identifier != nullptr || !root->members.is_empty() || !root->traits.is_empty() ||
+			!root->annotations.is_empty() || root->extends_used || !root->icon_path.is_empty() || parser.is_tool();
+	if (has_comment && !has_declaration) {
+		mark_unsupported("the script has comments but no declarations, so they would be lost.");
+		return FAILED;
+	}
 
 	StringBuilder code_block;
 	if (parser.is_tool()) {
@@ -88,6 +128,12 @@ Error GDScriptFormat::format(const String &p_code, String &r_formatted_code) {
 
 	code_block += parse_class(root, 0);
 
+	if (unsupported_ast) {
+		// Fail-closed: the tree contains something this formatter cannot print faithfully,
+		// so refuse to format instead of returning lossy text (callers keep the original).
+		return FAILED;
+	}
+
 	String output = code_block.as_string();
 
 	while (output.ends_with("\n\n")) {
@@ -100,6 +146,19 @@ Error GDScriptFormat::format(const String &p_code, String &r_formatted_code) {
 	r_formatted_code += output;
 
 	return OK;
+}
+
+void GDScriptFormat::mark_unsupported(const String &p_reason) {
+	if (!unsupported_ast) {
+		unsupported_ast = true;
+		GDScriptParser::ParserError parser_error;
+		parser_error.message = vformat("The formatter cannot preserve this code: %s", p_reason);
+		parser_error.start_line = 0;
+		parser_error.start_column = 0;
+		parser_error.end_line = 0;
+		parser_error.end_column = 0;
+		parser_errors.push_back(parser_error);
+	}
 }
 
 void GDScriptFormat::find_custom_newlines(const String &p_code) {
@@ -148,6 +207,7 @@ bool GDScriptFormat::children_have_comments(const GDP::Node *p_parent, bool p_re
 						children = false;
 						break;
 					case GDP::ClassNode::Member::Type::CLASS:
+					case GDP::ClassNode::Member::Type::TRAIT:
 					case GDScriptParser::ClassNode::Member::GROUP:
 						break;
 				}
@@ -339,6 +399,11 @@ String GDScriptFormat::parse_class_variable(const GDP::ClassNode *p_node, const 
 			annotation_string = parse_annotations(p_node->members[p_member_index].variable->annotations, p_indent_level, SPLIT);
 		}
 		output += annotation_string;
+		if (annotation_string.ends_with("\n")) {
+			// The annotations were split onto their own lines: restore the indentation
+			// for the declaration that follows on the next line.
+			output += indent(p_indent_level, false);
+		}
 	}
 	output += variable_string;
 	output += print_comment(p_node->members[p_member_index].variable, false);
@@ -349,6 +414,27 @@ String GDScriptFormat::parse_class_variable(const GDP::ClassNode *p_node, const 
 		output += "\n";
 	}
 
+	return output;
+}
+
+String GDScriptFormat::parse_uses(const GDP::UsesNode *p_node, const int p_indent_level) {
+	StringBuilder output;
+	output += indent(p_indent_level, false);
+	// A comment above the statement belongs to the UsesNode (uses is not a class
+	// member, so the class body loop cannot print its header comment for it).
+	output += print_comment(p_node, true, p_indent_level);
+	output += "uses ";
+	for (uint32_t i = 0; i < p_node->name.size(); ++i) {
+		if (i > 0) {
+			output += ".";
+		}
+		output += p_node->name[i]->name;
+	}
+	output += print_comment(p_node, false);
+	output += "\n";
+	if (new_lines.has(p_node->end_line)) {
+		output += "\n";
+	}
 	return output;
 }
 
@@ -374,12 +460,35 @@ String GDScriptFormat::parse_class(const GDP::ClassNode *p_node, const int p_ind
 		output += "\n";
 		has_section = true;
 	}
+	// Class-level annotations (e.g. @abstract, @static_unload, or custom metadata
+	// annotations such as @Author(...)). @tool and @icon are already emitted above
+	// from their dedicated fields, so skip them here to avoid printing them twice.
+	if (!p_node->annotations.is_empty()) {
+		List<GDP::AnnotationNode *> annotations;
+		for (GDP::AnnotationNode *annotation : p_node->annotations) {
+			if (annotation->name == StringName("@tool") || annotation->name == StringName("@icon")) {
+				continue;
+			}
+			annotations.push_back(annotation);
+		}
+		if (!annotations.is_empty()) {
+			for (GDP::AnnotationNode *annotation : annotations) {
+				List<GDP::AnnotationNode *> single_annotation;
+				single_annotation.push_back(annotation);
+				// SPLIT puts every annotation on its own line; re-indent afterwards so the
+				// next annotation (or the class line itself) keeps the member indentation.
+				output += parse_annotations(single_annotation, p_indent_level, SPLIT);
+				output += indent(p_indent_level, false);
+			}
+			has_section = true;
+		}
+	}
 	if (p_node->identifier != nullptr) {
 		if (p_node->outer != nullptr) {
 			const String pre_comment = print_comment(p_node, true, p_indent_level);
 			const String comment = print_comment(p_node, false);
 			output += pre_comment;
-			output += "class ";
+			output += p_node->type == GDP::Node::Type::TRAIT ? "trait " : "class ";
 			output += p_node->identifier->name;
 			output += ":";
 			output += comment + "\n";
@@ -429,7 +538,7 @@ String GDScriptFormat::parse_class(const GDP::ClassNode *p_node, const int p_ind
 		has_section = true;
 	}
 
-	if (!p_node->members.is_empty()) {
+	if (!p_node->members.is_empty() || !p_node->traits.is_empty()) {
 		Vector<GDP::EnumNode *> completed_values;
 
 		if (has_section) {
@@ -438,7 +547,23 @@ String GDScriptFormat::parse_class(const GDP::ClassNode *p_node, const int p_ind
 			}
 		}
 		int indent_mod = p_node->outer != nullptr ? 1 : 0;
-		for (int i = 0; i < p_node->members.size(); ++i) {
+		const int member_indent = p_indent_level + indent_mod;
+		uint32_t uses_index = 0;
+		for (int i = 0; i < (int)p_node->members.size(); ++i) {
+			if (p_node->members[i].type == GDP::ClassNode::Member::Type::UNDEFINED) {
+				// Fail-closed: an undefined member cannot be printed faithfully, so refuse
+				// to format instead of silently dropping it from the output.
+				mark_unsupported("Undefined class member in the syntax tree.");
+				continue;
+			}
+			// "uses" statements are stored in ClassNode::traits, outside of "members";
+			// emit the ones that appear before this member in the source to keep the
+			// declaration order of the class body.
+			const int member_line = p_node->members[i].get_line();
+			while (uses_index < p_node->traits.size() && p_node->traits[uses_index]->start_line < member_line) {
+				output += parse_uses(p_node->traits[uses_index], member_indent);
+				uses_index++;
+			}
 			// Section newlines.
 			switch (p_node->members[i].type) {
 				case GDP::ClassNode::Member::Type::FUNCTION: {
@@ -516,6 +641,24 @@ String GDScriptFormat::parse_class(const GDP::ClassNode *p_node, const int p_ind
 					output += parse_class(p_node->members[i].m_class, p_indent_level + indent_mod);
 					skip_newline = p_node->members[i].m_class->outer != nullptr;
 					break;
+				case GDP::ClassNode::Member::Type::TRAIT: {
+					const GDP::TraitNode *member_trait = static_cast<const GDP::TraitNode *>(p_node->members[i].m_class);
+					if (member_trait->is_file_trait) {
+						// "trait Name" without a body declares that the whole file is the
+						// trait: its members are the enclosing class members, which are
+						// printed below, so only the declaration line itself is emitted.
+						output += print_comment(member_trait, true, p_indent_level + indent_mod);
+						output += "trait ";
+						output += member_trait->identifier->name;
+						output += print_comment(member_trait, false);
+						if (new_lines.has(member_trait->end_line)) {
+							output += "\n";
+						}
+					} else {
+						output += parse_class(p_node->members[i].m_class, p_indent_level + indent_mod);
+						skip_newline = p_node->members[i].m_class->outer != nullptr;
+					}
+				} break;
 				case GDP::ClassNode::Member::Type::ENUM: {
 					output += parse_enum(p_node->members[i].m_enum, p_indent_level + indent_mod);
 					if ((i < p_node->members.size() - 1 && p_node->members[i + 1].type != GDP::ClassNode::Member::Type::CONSTANT && p_node->members[i + 1].type != GDP::ClassNode::Member::Type::ENUM && p_node->members[i + 1].type != GDP::ClassNode::Member::Type::ENUM_VALUE) || new_lines.has(p_node->members[i].m_enum->end_line)) {
@@ -533,13 +676,31 @@ String GDScriptFormat::parse_class(const GDP::ClassNode *p_node, const int p_ind
 						skip_newline = true;
 					}
 				} break;
+				case GDScriptParser::ClassNode::Member::GROUP: {
+					// Standalone grouping annotations (e.g. @export_group) are members of
+					// their own; print them so they are not silently dropped.
+					List<GDP::AnnotationNode *> annotations;
+					annotations.push_back(p_node->members[i].annotation);
+					output += parse_annotations(annotations, p_indent_level + indent_mod, SPLIT);
+					// SPLIT already terminated the annotation line with a newline, so the
+					// generic newline below must be skipped: adding it as well would insert a
+					// blank line that is not in the source and break the round-trip.
+					skip_newline = true;
+					if (new_lines.has(p_node->members[i].annotation->end_line)) {
+						output += "\n";
+					}
+				} break;
 				case GDP::ClassNode::Member::Type::UNDEFINED:
-				case GDScriptParser::ClassNode::Member::GROUP:
 					break;
 			}
 			if (!skip_newline) {
 				output += "\n";
 			}
+		}
+		// "uses" statements after the last member (a class body may end with them).
+		while (uses_index < p_node->traits.size()) {
+			output += parse_uses(p_node->traits[uses_index], member_indent);
+			uses_index++;
 		}
 	} else if (p_node->outer != nullptr && !p_node->extends_used) {
 		output += indent(p_indent_level + 1, false) + "pass\n";
@@ -752,6 +913,22 @@ String GDScriptFormat::parse_constant(const GDP::ConstantNode *p_node, const int
 
 	StringBuilder output;
 	output += print_comment(p_node, true, p_indent_level);
+	if (!p_node->annotations.is_empty()) {
+		// Keep the annotations on the same line as the constant when they fit,
+		// mirroring how variable annotations are printed.
+		const int indent_size = tab_size * p_indent_level;
+		const String constant_string = declaration.as_string() + value + print_comment(p_node, false);
+		String annotation_string = parse_annotations(p_node->annotations, p_indent_level);
+		if (indent_size + get_length_without_comments(annotation_string) + get_length_without_comments(constant_string) > line_length_maximum) {
+			annotation_string = parse_annotations(p_node->annotations, p_indent_level, SPLIT);
+		}
+		output += annotation_string;
+		if (annotation_string.ends_with("\n")) {
+			// The annotations were split onto their own lines: restore the indentation
+			// for the declaration that follows on the next line.
+			output += indent(p_indent_level, false);
+		}
+	}
 	output += declaration;
 	output += value;
 	output += print_comment(p_node, false);
@@ -847,7 +1024,25 @@ String GDScriptFormat::parse_variable(const GDP::VariableNode *p_node, const int
 String GDScriptFormat::parse_variable_with_comments(const GDP::VariableNode *p_node, int p_indent_level, const BreakType p_break_type) {
 	StringBuilder output;
 	output += print_comment(p_node, true, p_indent_level);
-	output += parse_variable(p_node, p_indent_level, p_break_type);
+	if (!p_node->annotations.is_empty()) {
+		// Statement annotations (e.g. @warning_ignore) are attached to the local
+		// variable declaration; keep them on the same line when they fit.
+		const int indent_size = tab_size * p_indent_level;
+		const String variable_string = parse_variable(p_node, p_indent_level, p_break_type);
+		String annotation_string = parse_annotations(p_node->annotations, p_indent_level);
+		if (indent_size + get_length_without_comments(annotation_string) + get_length_without_comments(variable_string) > line_length_maximum) {
+			annotation_string = parse_annotations(p_node->annotations, p_indent_level, SPLIT);
+		}
+		output += annotation_string;
+		if (annotation_string.ends_with("\n")) {
+			// The annotations were split onto their own lines: restore the indentation
+			// for the declaration that follows on the next line.
+			output += indent(p_indent_level, false);
+		}
+		output += variable_string;
+	} else {
+		output += parse_variable(p_node, p_indent_level, p_break_type);
+	}
 	output += print_comment(p_node, false);
 	return output;
 }
@@ -914,6 +1109,21 @@ String GDScriptFormat::parse_signal(const GDP::SignalNode *p_node, const int p_i
 
 	StringBuilder output;
 	output += print_comment(p_node, true, p_indent_level);
+	if (!p_node->annotations.is_empty()) {
+		// Keep the annotations on the same line as the signal when they fit,
+		// mirroring how variable annotations are printed.
+		const int indent_size = tab_size * p_indent_level;
+		String annotation_string = parse_annotations(p_node->annotations, p_indent_level);
+		if (indent_size + get_length_without_comments(annotation_string) + get_length_without_comments(signal_string.as_string()) > line_length_maximum) {
+			annotation_string = parse_annotations(p_node->annotations, p_indent_level, SPLIT);
+		}
+		output += annotation_string;
+		if (annotation_string.ends_with("\n")) {
+			// The annotations were split onto their own lines: restore the indentation
+			// for the declaration that follows on the next line.
+			output += indent(p_indent_level, false);
+		}
+	}
 	output += signal_string;
 	output += print_comment(p_node, false);
 
@@ -998,6 +1208,9 @@ String GDScriptFormat::parse_expression(const GDP::ExpressionNode *p_node, const
 			expression = parse_lambda(dynamic_cast<const GDP::LambdaNode *>(p_node), p_indent_level);
 			break;
 		default:
+			// Fail-closed: the formatter cannot reproduce this expression kind, so refuse
+			// to format instead of returning truncated code.
+			mark_unsupported(vformat("Unsupported expression node type %s.", itos((int)p_node->type)));
 			break;
 	}
 
@@ -1308,6 +1521,15 @@ String GDScriptFormat::parse_match_pattern(const GDP::PatternNode *p_node, const
 String GDScriptFormat::parse_match_branch(const GDP::MatchBranchNode *p_node, const int p_indent_level) {
 	StringBuilder output;
 	output += print_comment(p_node, true, p_indent_level);
+	if (!p_node->annotations.is_empty()) {
+		// Match branch annotations (e.g. @warning_ignore) must not be dropped.
+		for (GDP::AnnotationNode *annotation : p_node->annotations) {
+			List<GDP::AnnotationNode *> single_annotation;
+			single_annotation.push_back(annotation);
+			output += parse_annotations(single_annotation, p_indent_level, SPLIT);
+			output += indent(p_indent_level, false);
+		}
+	}
 	for (int i = 0; i < p_node->patterns.size(); ++i) {
 		output += parse_match_pattern(p_node->patterns[i], p_indent_level);
 		if (i < p_node->patterns.size() - 1) {
@@ -1397,6 +1619,18 @@ String GDScriptFormat::parse_suite(const GDP::SuiteNode *p_node, const int p_ind
 		const bool is_last_statement = statement_index == p_node->statements.size() - 1;
 		output += indent(p_indent_level);
 
+		// Statement annotations (e.g. @warning_ignore) are attached to the statement node.
+		// Local variables and constants print their own annotations, everything else is
+		// printed here so no annotation category is silently dropped.
+		if (!statement->annotations.is_empty() && statement->type != GDP::Node::Type::VARIABLE && statement->type != GDP::Node::Type::CONSTANT) {
+			for (GDP::AnnotationNode *annotation : statement->annotations) {
+				List<GDP::AnnotationNode *> single_annotation;
+				single_annotation.push_back(annotation);
+				output += parse_annotations(single_annotation, p_indent_level, SPLIT);
+				output += indent(p_indent_level, false);
+			}
+		}
+
 		ParserFunc parser = nullptr;
 
 		String raw_statement = "";
@@ -1454,9 +1688,14 @@ String GDScriptFormat::parse_suite(const GDP::SuiteNode *p_node, const int p_ind
 			case GDP::Node::Type::SUBSCRIPT:
 			case GDP::Node::Type::TERNARY_OPERATOR:
 			case GDP::Node::Type::UNARY_OPERATOR:
+			case GDP::Node::Type::CAST:
+			case GDP::Node::Type::TYPE_TEST:
+			case GDP::Node::Type::SAFE_NAVIGATION:
 				parser = reinterpret_cast<ParserFunc>(&GDScriptFormat::parse_expression);
 				break;
 			default:
+				// Fail-closed: an unknown statement type must not be silently dropped.
+				mark_unsupported(vformat("Unsupported statement type %s in a suite.", itos((int)statement->type)));
 				break;
 		}
 

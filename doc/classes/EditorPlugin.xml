@@ -616,6 +616,12 @@
 				Minimizes the bottom panel.
 			</description>
 		</method>
+		<method name="is_global_plugin" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] if this plugin is a global plugin, i.e. it was loaded from the editor data directory's [code]addons[/code] folder instead of from the project. Global plugins run in every project opened with this editor installation; see [member EditorSettings.editor/plugins/global_enabled] for how they are enabled.
+			</description>
+		</method>
 		<method name="make_bottom_panel_item_visible">
 			<return type="void" />
 			<param index="0" name="item" type="Control" />

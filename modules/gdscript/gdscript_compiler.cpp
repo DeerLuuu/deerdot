@@ -268,7 +268,19 @@ static HashMap<const GDScriptParser::PlaceholderNode *, GDScriptCodeGenerator::A
 static int _safe_navigation_local_counter = 0;
 
 GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &codegen, Error &r_error, const GDScriptParser::ExpressionNode *p_expression, bool p_root, bool p_initializer) {
-	if (p_expression->is_constant && !(p_expression->type_constraint.is_meta_type && p_expression->type_constraint.kind == GDScriptParser::DataType::CLASS)) {
+	if (p_expression->type == GDScriptParser::Node::PLACEHOLDER) {
+		// A safe-navigation placeholder must always resolve through the
+		// placeholder map to the local that holds the evaluated base, so the
+		// chain is only executed when that base is not null. Taking the
+		// constant shortcut here would compile the chain against the base's
+		// constant value (or, before the analyzer copied it, a default null)
+		// instead of the checked local.
+	} else if (p_expression->is_constant && !(p_expression->type_constraint.is_meta_type && (p_expression->type_constraint.kind == GDScriptParser::DataType::CLASS || p_expression->type_constraint.kind == GDScriptParser::DataType::TRAIT))) {
+		// Meta types of classes are not folded: the identifier branches below
+		// resolve them to script/class constants and static members. Traits
+		// must be excluded too: a trait has no runtime object of its own, so
+		// folding its name yields a null "class" constant whose members cannot
+		// be accessed (see the Traits section in doc_classes/@GDScript.xml).
 		return codegen.add_constant(p_expression->reduced_value);
 	}
 
@@ -691,7 +703,13 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 						if (subscript->is_attribute) {
 							// May be static built-in method call.
 							if (!call->is_super && subscript->base->type == GDScriptParser::Node::IDENTIFIER && GDScriptParser::get_builtin_type(static_cast<GDScriptParser::IdentifierNode *>(subscript->base)->name) < Variant::VARIANT_MAX) {
-								gen->write_call_builtin_type_static(result, GDScriptParser::get_builtin_type(static_cast<GDScriptParser::IdentifierNode *>(subscript->base)->name), subscript->attribute->name, arguments);
+								Variant::Type builtin_type = GDScriptParser::get_builtin_type(static_cast<GDScriptParser::IdentifierNode *>(subscript->base)->name);
+								if (!Variant::has_builtin_method(builtin_type, subscript->attribute->name)) {
+									_set_error(vformat(R"(Invalid call to a static built-in method "%s" on type "%s".)", subscript->attribute->name, Variant::get_type_name(builtin_type)), call->callee);
+									r_error = ERR_COMPILATION_FAILED;
+									return GDScriptCodeGenerator::Address();
+								}
+								gen->write_call_builtin_type_static(result, builtin_type, subscript->attribute->name, arguments);
 							} else if (!call->is_super && subscript->base->type == GDScriptParser::Node::IDENTIFIER && call->function_name != SNAME("new") &&
 									static_cast<GDScriptParser::IdentifierNode *>(subscript->base)->source == GDScriptParser::IdentifierNode::NATIVE_CLASS && !Engine::get_singleton()->has_singleton(static_cast<GDScriptParser::IdentifierNode *>(subscript->base)->name)) {
 								// It's a static native method call.
@@ -732,6 +750,14 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 										gen->write_call(result, base, call->function_name, arguments);
 									}
 								} else if (base.type.kind == GDScriptDataType::BUILTIN) {
+									if (!Variant::has_builtin_method(base.type.builtin_type, call->function_name)) {
+										// Never call write_call_builtin_type() with a method the type
+										// does not have: the validated opcode would embed a null
+										// method pointer and crash the VM when executed.
+										_set_error(vformat(R"(Invalid call to a built-in method "%s" on a base of type "%s".)", call->function_name, Variant::get_type_name(base.type.builtin_type)), call->callee);
+										r_error = ERR_COMPILATION_FAILED;
+										return GDScriptCodeGenerator::Address();
+									}
 									gen->write_call_builtin_type(result, base, base.type.builtin_type, call->function_name, arguments);
 								} else {
 									gen->write_call(result, base, call->function_name, arguments);
@@ -2975,13 +3001,18 @@ Error GDScriptCompiler::_prepare_compilation(GDScript *p_script, const GDScriptP
 	// test can answer for an instance at runtime: a trait has no runtime type of
 	// its own. Done for every class script (inner classes included), because an
 	// inner class can use a trait the file's root class does not.
+	// The identity is the trait's fully-qualified name, not its short name: two
+	// traits of the same name in different files or inner classes must not
+	// answer for each other.
 	{
 		HashSet<StringName> traits;
 		if (p_script->base.is_valid()) {
 			traits = p_script->base->traits;
 		}
 		for (const String &trait_fqcn : p_class->traits_fqtn) {
-			traits.insert(GDScriptAnalyzer::trait_name_from_fqcn(trait_fqcn));
+			if (!trait_fqcn.is_empty()) {
+				traits.insert(StringName(trait_fqcn));
+			}
 		}
 		p_script->traits = traits;
 	}

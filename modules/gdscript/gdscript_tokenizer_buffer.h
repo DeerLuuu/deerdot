@@ -39,7 +39,7 @@ public:
 		COMPRESS_ZSTD,
 	};
 
-	static constexpr uint32_t TOKENIZER_VERSION = 105;
+	static constexpr uint32_t TOKENIZER_VERSION = 106;
 	static constexpr uint32_t TOKEN_BYTE_MASK = 0x80;
 	static constexpr uint32_t TOKEN_BITS = 8;
 	static constexpr uint32_t TOKEN_MASK = (1 << (TOKEN_BITS - 1)) - 1;
@@ -52,6 +52,10 @@ public:
 	Vector<Token> tokens;
 	int current = 0;
 	uint32_t current_line = 1;
+	// Line the text tokenizer ends on. Synthetic tokens emitted at the end of the stream
+	// (newline, dedents, EOF) use it so positions match the text tokenizer. -1 when the
+	// buffer was created before this information was serialized.
+	int final_line = -1;
 
 	bool multiline_mode = false;
 	List<int> indent_stack;
@@ -86,4 +90,8 @@ public:
 #endif // TOOLS_ENABLED
 
 	virtual Token scan() override;
+
+	// Peeks ahead without consuming tokens, matching the text tokenizer semantics: offset 0
+	// returns the token after the current one. The replay state is restored afterwards.
+	virtual Token peek(int p_offset = 0) override;
 };

@@ -1,0 +1,2 @@
+GDTEST_ANALYZER_ERROR
+>> ERROR at line 10: Trait "SameName" is declared in more than one file: "trait_duplicate_a.notest.gd" and "trait_duplicate_b.notest.gd". Trait names are global, so rename one of them.

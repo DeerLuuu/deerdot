@@ -1206,6 +1206,14 @@ void GDScriptByteCodeGenerator::write_call_utility(const Address &p_target, cons
 void GDScriptByteCodeGenerator::write_call_builtin_type(const Address &p_target, const Address &p_base, Variant::Type p_type, const StringName &p_method, bool p_is_static, const Vector<Address> &p_arguments) {
 	bool is_validated = false;
 
+	// A validated built-in call embeds the method's function pointer in the
+	// bytecode. If the type does not have the method, that pointer is null and
+	// executing the opcode crashes the VM (the pointer table's bounds check
+	// cannot see a null entry). The compiler refuses such calls before getting
+	// here; this guard keeps a null pointer out of the bytecode even if some
+	// other path misses the check.
+	ERR_FAIL_COND_MSG(!Variant::has_builtin_method(p_type, p_method), vformat(R"(Invalid call to a built-in method "%s" on type "%s": the method does not exist.)", p_method, Variant::get_type_name(p_type)));
+
 	// Check if all types are correct.
 	if (Variant::is_builtin_method_vararg(p_type, p_method)) {
 		is_validated = false; // Vararg needs runtime checks, can't use validated call.

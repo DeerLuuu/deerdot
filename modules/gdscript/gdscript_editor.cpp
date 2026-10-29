@@ -160,16 +160,44 @@ Vector<ScriptLanguage::ScriptTemplate> GDScriptLanguage::get_built_in_templates(
 
 #ifdef TOOLS_ENABLED
 
+// Returns the documentation comment attached to a member, or an empty string.
+static String get_member_doc_text(const GDScriptParser::ClassNode::Member &p_member) {
+	switch (p_member.type) {
+		case GDScriptParser::ClassNode::Member::CONSTANT:
+			return p_member.constant->doc_data.description;
+		case GDScriptParser::ClassNode::Member::FUNCTION:
+			return p_member.function->doc_data.description;
+		case GDScriptParser::ClassNode::Member::SIGNAL:
+			return p_member.signal->doc_data.description;
+		case GDScriptParser::ClassNode::Member::VARIABLE:
+			return p_member.variable->doc_data.description;
+		case GDScriptParser::ClassNode::Member::ENUM:
+			return p_member.m_enum->doc_data.description;
+		case GDScriptParser::ClassNode::Member::ENUM_VALUE:
+			return p_member.enum_value.doc_data.description;
+		default:
+			return String();
+	}
+}
+
 // Collects one entry per member as "name:line:kind", so the editor can show the
 // icon matching the kind. Members of an inner class are listed under the class,
 // and members taken from a trait are listed under the trait. The entries are
 // appended in declaration order: a line number cannot be the key, since two
 // members (a copied one included) can share a line and one entry would be lost.
-static void get_member_names_recursively(const GDScriptParser::ClassNode *p_class, const String &p_prefix, Vector<String> &r_members) {
+//
+// Each entry carries three extra fields after the kind, separated by
+// EditorLanguage::MEMBER_ENTRY_SEPARATOR: the documentation comment, the path
+// of the file that declares the member, and its one-based declaration line.
+// They let the outline show docs and send a click on a trait-provided member
+// to the file and line that declare it. The first "name:line:kind" part keeps
+// its old shape, so quick open (which reads only the name and the line) is
+// unaffected.
+static void get_member_names_recursively(const GDScriptParser::ClassNode *p_class, const String &p_prefix, const String &p_path, Vector<String> &r_members) {
 	for (const GDScriptParser::ClassNode::Member &member : p_class->members) {
 		if (member.type == GDScriptParser::ClassNode::Member::CLASS || member.type == GDScriptParser::ClassNode::Member::TRAIT) {
 			const String new_prefix = member.m_class->identifier->name;
-			get_member_names_recursively(member.m_class, p_prefix.is_empty() ? new_prefix : p_prefix + "." + new_prefix, r_members);
+			get_member_names_recursively(member.m_class, p_prefix.is_empty() ? new_prefix : p_prefix + "." + new_prefix, p_path, r_members);
 			continue;
 		}
 
@@ -202,6 +230,11 @@ static void get_member_names_recursively(const GDScriptParser::ClassNode *p_clas
 
 		String prefix = p_prefix;
 		int line = node->start_line;
+		// The line the member is declared on in the file that declares it. For a
+		// member copied from a trait this is a line of the trait's file, not of
+		// this one.
+		const int declaration_line = node->start_line;
+		String declaration_path;
 		if (!member.trait_origin.is_empty()) {
 			// The first trait that brought this member in names the group it is
 			// listed under, like the class of a member of an inner class.
@@ -210,14 +243,39 @@ static void get_member_names_recursively(const GDScriptParser::ClassNode *p_clas
 			prefix = prefix.is_empty() ? trait_name : prefix + "." + trait_name;
 			// The member was declared in the trait's file, so its line is
 			// meaningless here. The `uses` statement that brought it in is the
-			// closest place in this document.
+			// closest place in this document (and what quick open jumps to).
 			if (member.trait_use_line > 0) {
 				line = member.trait_use_line;
+			}
+			// A trait's fully-qualified name is either "<script path>::Name"
+			// (a file-level trait, or a trait nested in a class without a
+			// class_name) or "<class name>::Name" (nested in a class that has a
+			// class_name, which can only be named from its own file). The path
+			// prefix is therefore the declaring file whenever it looks like one;
+			// a plain name is a globally registered file-level trait.
+			const int path_split = origin.find("::");
+			if (path_split > 0) {
+				const String path_prefix = origin.substr(0, path_split);
+				if (path_prefix.begins_with("res://") || path_prefix.is_absolute_path()) {
+					declaration_path = path_prefix;
+				}
+			}
+			if (declaration_path.is_empty() && !origin.contains("::")) {
+				declaration_path = GDScriptLanguage::get_global_trait_path(origin);
+			}
+			if (declaration_path.is_empty()) {
+				// Declared in this file (class_name-nested trait, or a file-level
+				// trait whose script has no path yet).
+				declaration_path = p_path;
 			}
 		}
 
 		const String full_name = prefix.is_empty() ? String(member_name) : prefix + "." + String(member_name);
-		r_members.push_back(full_name + ":" + itos(line) + ":" + kind);
+		String entry = full_name + ":" + itos(line) + ":" + kind;
+		entry += String::chr(EditorLanguage::MEMBER_ENTRY_SEPARATOR) + get_member_doc_text(member);
+		entry += String::chr(EditorLanguage::MEMBER_ENTRY_SEPARATOR) + declaration_path;
+		entry += String::chr(EditorLanguage::MEMBER_ENTRY_SEPARATOR) + itos(declaration_line);
+		r_members.push_back(entry);
 	}
 }
 
@@ -288,7 +346,7 @@ bool GDScriptEditorLanguage::validate(const String &p_script, const String &p_pa
 		const GDScriptParser::ClassNode *cl = parser.get_tree();
 		Vector<String> members;
 
-		get_member_names_recursively(cl, "", members);
+		get_member_names_recursively(cl, "", p_path, members);
 
 		for (const String &member : members) {
 			r_functions->push_back(member);
@@ -4111,6 +4169,19 @@ static void _find_call_arguments(GDScriptParser::CompletionContext &p_context, c
 
 			List<SnippetTabStop> tab_stops;
 			const String expanded_body = SnippetParser::parse(snippet.body, snippet_variables, tab_stops);
+
+			if (expanded_body.is_empty()) {
+				// The loader already drops bodies that expand to nothing without
+				// variable substitution (see GDScriptLanguage::_load_snippet_file),
+				// but resolving the real variables here can still leave empty text
+				// (e.g. a body whose only content is a variable that resolves to
+				// empty). This is the second guard: offering such an option would
+				// insert no text, accepting it would index out of bounds in
+				// CodeEdit::confirm_code_completion, and the zero-length candidate
+				// would wrongly start a SnippetSession on the next text change
+				// (audit B6/S-F2).
+				continue;
+			}
 
 			EditorLanguage::CompletionOption option;
 			option.insert_text = expanded_body;

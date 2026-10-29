@@ -66,6 +66,32 @@ GDScriptAnalyzer *GDScriptParserRef::get_analyzer() {
 	return analyzer;
 }
 
+// Parses the scripts declaring the traits this script uses, before the analyzer
+// resolves "uses". A cross-file trait must work no matter which script a process
+// loads first, so the declaring file is pulled in as a dependency here.
+static void _preload_trait_declarations(GDScriptParser *p_parser, const String &p_owner) {
+	const List<String> dependencies = p_parser->get_dependencies();
+	for (const String &path : dependencies) {
+		if (GDScriptParser::are_same_script_file(path, p_owner)) {
+			continue;
+		}
+		// Only parse the declaration: a trait declaration is used at analysis time
+		// (its members are copied), not compiled as part of the script that uses it,
+		// so this preload must not register it as a compile dependency of the
+		// consumer. Otherwise the consumer's compilation fails whenever the
+		// declaration cannot be compiled on its own (for example a file-level trait
+		// file that also has a class_name).
+		Error err = OK;
+		Ref<GDScriptParserRef> ref = GDScriptCache::get_parser(path, GDScriptParserRef::PARSED, err);
+		if (ref.is_valid()) {
+			// Keep the ref in the parser's depended parsers so the analyzer reuses the
+			// parsed declaration instead of reloading it (a missing or broken
+			// declaration is reported when the analyzer resolves the "uses").
+			p_parser->keep_depended_parser(path, ref);
+		}
+	}
+}
+
 Error GDScriptParserRef::raise_status(Status p_new_status) {
 	ERR_FAIL_COND_V(clearing, ERR_BUG);
 	ERR_FAIL_COND_V(parser == nullptr && status != EMPTY, ERR_BUG);
@@ -90,6 +116,11 @@ Error GDScriptParserRef::raise_status(Status p_new_status) {
 					String source = GDScriptCache::get_source_code(remapped_path);
 					source_hash = source.hash();
 					result = get_parser()->parse(source, path, false);
+				}
+				if (result == OK) {
+					// The scripts declaring used traits have to be parsed (and thus
+					// registered) before the analyzer resolves "uses".
+					_preload_trait_declarations(get_parser(), path);
 				}
 			} break;
 			case PARSED: {
@@ -416,6 +447,18 @@ Ref<GDScript> GDScriptCache::get_cached_script(const String &p_path) {
 	return Ref<GDScript>();
 }
 
+// Whether p_path is a script that declares a trait at its top level. Such a script
+// is needed at analysis time only (the classes using the trait copy its members),
+// so failing to compile it must not fail the scripts that depend on it.
+static bool _is_trait_declaration(const String &p_path) {
+	if (!GDScriptCache::has_parser(p_path)) {
+		return false;
+	}
+	Error err = OK;
+	Ref<GDScriptParserRef> ref = GDScriptCache::get_parser(p_path, GDScriptParserRef::PARSED, err);
+	return ref.is_valid() && ref->get_parser() != nullptr && ref->get_parser()->declares_global_trait();
+}
+
 Error GDScriptCache::finish_compiling(const String &p_owner) {
 	MutexLock lock(singleton->mutex);
 
@@ -431,6 +474,14 @@ Error GDScriptCache::finish_compiling(const String &p_owner) {
 		Error this_err = OK;
 		// No need to save the script. We assume it's already referenced in the owner.
 		get_full_script(E, this_err);
+
+		if (this_err != OK && _is_trait_declaration(E)) {
+			// A trait declaration is not compiled as part of the scripts that use it.
+			// If it cannot be compiled on its own, the analyzer already reports the
+			// problem at the "uses" statement that needs it, so keep this dependency
+			// from failing the owner's compilation.
+			this_err = OK;
+		}
 
 		if (this_err != OK) {
 			err = this_err;

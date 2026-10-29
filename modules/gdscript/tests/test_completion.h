@@ -34,6 +34,7 @@
 
 #include "../editor/gdscript_editor_language.h"
 #include "../gdscript.h"
+#include "../gdscript_parser.h"
 #include "gdscript_test_runner.h"
 
 #include "core/config/project_settings.h"
@@ -48,6 +49,7 @@
 #include "scene/resources/packed_scene.h"
 #include "scene/theme/theme_db.h"
 #include "tests/test_macros.h"
+#include "tests/test_utils.h"
 
 #include "modules/modules_enabled.gen.h" // IWYU pragma: keep. For mono.
 
@@ -266,6 +268,157 @@ TEST_SUITE("[Modules][GDScript][Completion]") {
 
 		setup_global_classes("modules/gdscript/tests/scripts/completion");
 		test_directory("modules/gdscript/tests/scripts/completion");
+
+		finish_language();
+	}
+
+	TEST_CASE("[Editor] Snippets that expand to nothing are not loaded or suggested") {
+		init_language("modules/gdscript/tests/scripts");
+
+		// Self-contained fixtures: point the project snippet directory at a
+		// temporary folder holding a regular snippet plus two whose bodies are
+		// only tab stops, so they are not empty as written but expand to empty
+		// text (audit B6/S-F2). The loader must drop such a body instead of
+		// registering a snippet that inserts nothing; the completion assembly
+		// keeps its own guard as well.
+		String old_search_path;
+		if (ProjectSettings::get_singleton()->has_setting("editor/snippets/search_path")) {
+			old_search_path = ProjectSettings::get_singleton()->get_setting("editor/snippets/search_path");
+		}
+		const String temp_dir = TestUtils::get_temp_path("snippets_empty_expansion");
+		DirAccess::make_dir_recursive_absolute(temp_dir);
+		{
+			Ref<FileAccess> f = FileAccess::open(temp_dir.path_join("empty_expansion.json"), FileAccess::WRITE);
+			ERR_FAIL_COND(f.is_null());
+			f->store_string("{\n"
+							"\t\"Regular\": {\n"
+							"\t\t\"prefix\": \"regsnip\",\n"
+							"\t\t\"body\": [\"regular_body()\"],\n"
+							"\t\t\"description\": \"control snippet\"\n"
+							"\t},\n"
+							"\t\"Empty Stop\": {\n"
+							"\t\t\"prefix\": \"emptyexp\",\n"
+							"\t\t\"body\": [\"$0\"],\n"
+							"\t\t\"description\": \"expands to empty text\"\n"
+							"\t},\n"
+							"\t\"Empty Placeholder\": {\n"
+							"\t\t\"prefix\": \"emptyph\",\n"
+							"\t\t\"body\": [\"${1:}\"],\n"
+							"\t\t\"description\": \"expands to empty text\"\n"
+							"\t}\n"
+							"}\n");
+			f->flush();
+		}
+		ProjectSettings::get_singleton()->set_setting("editor/snippets/search_path", temp_dir);
+
+		GDScriptLanguage::get_singleton()->load_snippets();
+		const HashMap<String, GDScriptLanguage::SnippetConfig> &snippets = GDScriptLanguage::get_singleton()->_get_snippets();
+		CHECK(snippets.has("regsnip")); // The temporary snippet directory was scanned.
+		// A body that expands to nothing is not a snippet: the loader drops it, so
+		// it never becomes a completion source (load-side half of the B6 filter).
+		CHECK(!snippets.has("emptyexp"));
+		CHECK(!snippets.has("emptyph"));
+
+		List<EditorLanguage::CompletionOption> options;
+		String call_hint;
+		bool forced = false;
+		const String code = "func test():\n\temptyexp" + String::chr(0xFFFF) + "\n";
+
+		ERR_PRINT_OFF;
+		GDScriptEditorLanguage::get_singleton()->complete_code(code, "res://completion/snippets/snippet_is_offered.gd", nullptr, &options, forced, call_hint);
+		ERR_PRINT_ON;
+
+		bool has_regular_snippet = false;
+		bool has_empty_expansion = false;
+		bool has_empty_insert_text = false;
+		for (const EditorLanguage::CompletionOption &E : options) {
+			if (E.display.begins_with("regsnip\t")) {
+				has_regular_snippet = true;
+			}
+			if (E.display.begins_with("emptyexp\t") || E.display.begins_with("emptyph\t")) {
+				has_empty_expansion = true;
+			}
+			if (E.insert_text.is_empty()) {
+				has_empty_insert_text = true;
+			}
+		}
+		CHECK(has_regular_snippet); // Snippets are offered in this context at all.
+		CHECK(!has_empty_expansion); // Empty-expansion snippets were not loaded, and stay filtered if they were.
+		CHECK(!has_empty_insert_text); // No option may carry an empty insert text.
+
+		// Restore the default snippet directory for the remaining tests.
+		ProjectSettings::get_singleton()->set_setting("editor/snippets/search_path", old_search_path);
+		GDScriptLanguage::get_singleton()->load_snippets();
+		DirAccess::remove_absolute(temp_dir.path_join("empty_expansion.json"));
+
+		finish_language();
+	}
+
+	TEST_CASE("[Editor] Built-in annotations are completed with their argument hints") {
+		init_language("modules/gdscript/tests/scripts");
+
+		// @observable is registered as a built-in annotation (P1-H6), so it is part of
+		// the annotation list the completion and the editor lookups are built from.
+		GDScriptParser annotation_parser;
+		CHECK(annotation_parser.annotation_exists("@observable"));
+		CHECK(!annotation_parser.annotation_exists("@not_an_annotation"));
+		// The other built-in annotations keep their meaning.
+		CHECK(annotation_parser.annotation_exists("@export"));
+		CHECK(annotation_parser.annotation_exists("@export_group"));
+		CHECK(annotation_parser.annotation_exists("@tool"));
+
+		List<MethodInfo> annotations;
+		annotation_parser.get_annotation_list(&annotations);
+		const MethodInfo *observable_info = nullptr;
+		for (const MethodInfo &E : annotations) {
+			if (E.name == "@observable") {
+				observable_info = &E;
+			}
+		}
+		REQUIRE(observable_info != nullptr);
+		// The registered signature is the documented one: a single "signal" argument of
+		// type String, which is what the argument hint shows.
+		REQUIRE(observable_info->arguments.size() == 1);
+		CHECK(observable_info->arguments[0].name == "signal");
+		CHECK(observable_info->arguments[0].type == Variant::STRING);
+
+		const String path = "res://completion/annotation_completion.gd";
+		// The editor marks the cursor with this sentinel; the parser turns it into the
+		// completion position (without it no completion context is recorded).
+		const String cursor = String::chr(0xFFFF);
+
+		// Completing after "@" offers the built-in annotations, @observable included.
+		{
+			List<EditorLanguage::CompletionOption> options;
+			bool forced = false;
+			String call_hint;
+			ERR_PRINT_OFF;
+			GDScriptEditorLanguage::get_singleton()->complete_code("@" + cursor, path, nullptr, &options, forced, call_hint);
+			ERR_PRINT_ON;
+
+			bool has_observable = false;
+			bool has_export = false;
+			for (const EditorLanguage::CompletionOption &E : options) {
+				if (String(E.display) == "observable") {
+					has_observable = true;
+				} else if (String(E.display) == "export") {
+					has_export = true;
+				}
+			}
+			CHECK(has_observable);
+			CHECK(has_export);
+		}
+
+		// Inside the parentheses the argument hint describes the registered signature.
+		{
+			List<EditorLanguage::CompletionOption> options;
+			bool forced = false;
+			String call_hint;
+			ERR_PRINT_OFF;
+			GDScriptEditorLanguage::get_singleton()->complete_code("@observable(" + cursor, path, nullptr, &options, forced, call_hint);
+			ERR_PRINT_ON;
+			CHECK(call_hint.contains("signal: String"));
+		}
 
 		finish_language();
 	}

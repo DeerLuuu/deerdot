@@ -1042,12 +1042,21 @@ void CodeTextEditor::_complete_request() {
 	}
 
 	// Snippet options carry their tab stops in default_value: arm the session
-	// so accepting one starts Tab navigation over the inserted snippet.
+	// so accepting one starts Tab navigation over the inserted snippet. Every
+	// request re-sends the whole table, so the candidates of the previous
+	// request expire here instead of accumulating and pushing earlier ones out
+	// (audit H8/S-F4).
+	Ref<SnippetSession> snippet_session;
 	for (const EditorLanguage::CompletionOption &e : entries) {
 		const Vector<SnippetTabStop> tab_stops = SnippetSession::decode_stops(e.default_value);
-		if (!tab_stops.is_empty()) {
-			SnippetSession::get_for(text_editor)->arm(e.insert_text, tab_stops);
+		if (tab_stops.is_empty()) {
+			continue;
 		}
+		if (snippet_session.is_null()) {
+			snippet_session = SnippetSession::get_for(text_editor);
+			snippet_session->clear_pending();
+		}
+		snippet_session->arm(e.insert_text, tab_stops);
 	}
 
 	for (const EditorLanguage::CompletionOption &e : entries) {
@@ -1124,15 +1133,87 @@ Ref<Texture2D> CodeTextEditor::_get_completion_icon(const EditorLanguage::Comple
 	return tex;
 }
 
+void EditorRevealRunner::start(CanvasItem *p_target, const Ref<ShaderMaterial> &p_material, double p_duration_seconds, const Callable &p_on_finished) {
+	ERR_FAIL_NULL(p_target);
+	ERR_FAIL_COND(p_material.is_null());
+	target_id = p_target->get_instance_id();
+	material = p_material;
+	duration = MAX(p_duration_seconds, 0.0);
+	on_finished = p_on_finished;
+	elapsed = 0.0;
+	material->set_shader_parameter("elapsed", elapsed);
+	p_target->queue_redraw();
+	set_process(true);
+}
+
+void EditorRevealRunner::_finish() {
+	set_process(false);
+	CanvasItem *target = Object::cast_to<CanvasItem>(ObjectDB::get_instance(target_id));
+	if (target != nullptr) {
+		target->queue_redraw();
+	}
+	// Clear the state before calling back so the callback cannot observe a
+	// half-finished animation, then free the runner.
+	Callable finished = on_finished;
+	on_finished = Callable();
+	material = Ref<ShaderMaterial>();
+	if (finished.is_valid()) {
+		finished.call();
+	}
+	queue_free();
+}
+
+void EditorRevealRunner::_notification(int p_what) {
+	switch (p_what) {
+		case NOTIFICATION_PROCESS: {
+			CanvasItem *target = Object::cast_to<CanvasItem>(ObjectDB::get_instance(target_id));
+			if (material.is_null() || target == nullptr || !target->is_inside_tree() || target->get_material().ptr() != material.ptr()) {
+				// The target was freed or another material replaced the reveal:
+				// stop redrawing it.
+				_finish();
+				break;
+			}
+			elapsed += get_process_delta_time();
+			material->set_shader_parameter("elapsed", elapsed);
+			target->queue_redraw();
+			if (elapsed >= duration) {
+				_finish();
+			}
+		} break;
+
+		case NOTIFICATION_ENTER_TREE: {
+			// A reveal often starts while the editor is still laying out its docks
+			// (and script editors are reparented into panes/popouts). Exiting the
+			// tree suspends the drive below; without resuming here the reveal
+			// material stayed attached with a frozen "elapsed", leaving the
+			// target's content partially invisible until another reveal replaced it
+			// (t46 L1). start() arms the drive explicitly, so only resume one that
+			// owns a live material.
+			if (material.is_valid()) {
+				set_process(true);
+			}
+		} break;
+
+		case NOTIFICATION_EXIT_TREE: {
+			set_process(false);
+		} break;
+
+		default:
+			break;
+	}
+}
+
 // One-shot reveal for a freshly opened script. This is the "ghost code" layer: the real text is already
 // laid out, and the shader fades it in line by line (10 ms stagger, capped at 24 lines) with a
 // right-to-left wipe so the code appears to arrive from the right. Fragment shaders cannot move already
 // rasterized glyphs, so the horizontal part is a directional mask, not a translation. Once the reveal ends
 // the material is removed, which is the moment the real text "settles" and the ghost disappears.
+// The time base is the CPU-driven "elapsed" uniform, advanced by EditorRevealRunner; shader TIME only
+// advances on drawn frames, which low-processor mode skips (audit UX-F1/F2).
 static const char *const CODE_INTRO_REVEAL_SHADER = R"(
 shader_type canvas_item;
 
-uniform float start_time;
+uniform float elapsed = 0.0;
 uniform float line_height;
 uniform float line_stagger;
 uniform float line_duration;
@@ -1151,7 +1232,7 @@ void vertex() {
 void fragment() {
 	float row = floor(max(local_pos.y, 0.0) / max(line_height, 1.0));
 	float row_delay = min(row, max_lines) * line_stagger;
-	float t = clamp((TIME - start_time - row_delay) / max(line_duration, 0.001), 0.0, 1.0);
+	float t = clamp((elapsed - row_delay) / max(line_duration, 0.001), 0.0, 1.0);
 	float x = clamp(local_pos.x / max(reveal_width, 1.0), 0.0, 1.0);
 
 	// Phase A: a flat ghost silhouette sweeps in from the right. Syntax colors are ignored.
@@ -1192,7 +1273,6 @@ void CodeTextEditor::play_intro_reveal() {
 	Ref<ShaderMaterial> reveal_material;
 	reveal_material.instantiate();
 	reveal_material->set_shader(shader);
-	reveal_material->set_shader_parameter("start_time", (double)Time::get_singleton()->get_ticks_msec() / 1000.0);
 	reveal_material->set_shader_parameter("line_height", (double)text_editor->get_line_height());
 	// The line stagger is user-tunable; cap it so the whole non-blocking reveal still fits the 0.45 s
 	// carve-out (a 0 ms delay means every line starts together, i.e. one overall fade).
@@ -1225,8 +1305,11 @@ void CodeTextEditor::play_intro_reveal() {
 
 	const int revealed_lines = MIN(text_editor->get_line_count(), INTRO_MAX_LINES);
 	const double total = INTRO_LINE_DURATION + revealed_lines * line_stagger + 0.05;
-	Ref<SceneTreeTimer> timer = get_tree()->create_timer(total);
-	timer->connect(SNAME("timeout"), callable_mp(this, &CodeTextEditor::_finish_intro_reveal));
+	// Drive the animation from the CPU clock instead of shader TIME: TIME only
+	// advances on drawn frames, which low-processor mode skips (audit UX-F1).
+	EditorRevealRunner *runner = memnew(EditorRevealRunner);
+	add_child(runner);
+	runner->start(text_editor, reveal_material, total, callable_mp(this, &CodeTextEditor::_finish_intro_reveal));
 }
 
 void CodeTextEditor::_finish_intro_reveal() {

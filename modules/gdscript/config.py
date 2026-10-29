@@ -14,7 +14,6 @@ def get_doc_classes():
         "GDScriptLanguageProtocol",
         "GDScriptSyntaxHighlighter",
         "GDScriptTextDocument",
-        "GDScriptTrait",
         "GDScriptWorkspace",
     ]
 

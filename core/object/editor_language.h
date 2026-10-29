@@ -231,6 +231,15 @@ public:
 	};
 
 	/**
+	 * Separator between the fields of an outline entry appended to `r_functions`
+	 * of validate(). The fields are the historical "name:line:kind" part first,
+	 * then the member's documentation, the path of the file declaring it, and its
+	 * one-based declaration line. Consumers that only need the name and line can
+	 * keep reading the first two colon-separated slices.
+	 */
+	static constexpr char32_t MEMBER_ENTRY_SEPARATOR = 0x1f;
+
+	/**
 	 * Called by the editor to check a source fragment for diagnostics (warnings and errors).
 	 *
 	 * The language should also return a list of functions for the editor to show in the outline. It can also specify safe lines for highlighting. In the future those features might be separated.

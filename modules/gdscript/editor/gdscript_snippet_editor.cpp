@@ -174,22 +174,35 @@ void GDScriptSnippetEditor::open_snippets_editor() {
 	if (host == nullptr) {
 		return;
 	}
-	if (singleton == nullptr) {
-		singleton = memnew(GDScriptSnippetEditor);
-		host->add_child(singleton);
-		// Reset the singleton while the window is still leaving the tree, so a later open() cannot reuse a
-		// pointer that is about to be freed.
-		singleton->connect(SNAME("tree_exiting"), callable_mp(singleton, &GDScriptSnippetEditor::_reset_singleton));
-	} else if (singleton->get_parent() != host) {
+	// Work on a local pointer: reparent() below emits tree_exiting synchronously,
+	// which clears the static singleton although the window is only moving to
+	// another host. Reading the static after that would dereference nullptr
+	// (audit B5/S-F1).
+	GDScriptSnippetEditor *editor = singleton;
+	if (editor == nullptr) {
+		editor = memnew(GDScriptSnippetEditor); // The constructor assigns the singleton.
+		host->add_child(editor);
+		// Reset the singleton while the window is leaving the tree, so a later
+		// open() cannot reuse a pointer that is about to be freed. Wired after the
+		// constructor on purpose: this class is not registered in ClassDB, so its
+		// GDType is initialized lazily by the memnew() post-initialization step;
+		// connecting to inherited Node signals from the constructor fails with
+		// "nonexistent signal 'tree_exiting'" for the first instance.
+		editor->connect(SNAME("tree_exiting"), callable_mp(editor, &GDScriptSnippetEditor::_reset_singleton));
+	} else if (editor->get_parent() != host) {
 		// The script editor may have been floated (or docked again) since the window was created; follow it.
-		if (singleton->is_visible()) {
-			singleton->hide();
+		if (editor->is_visible()) {
+			editor->hide();
 		}
-		singleton->reparent(host);
+		editor->reparent(host);
+		// tree_exiting cleared the singleton while the window was moving between
+		// hosts, but the window is alive and inside the tree again: re-anchor it
+		// so the next open() reuses this window instead of leaking a second one.
+		singleton = editor;
 	}
 	// Show on the next idle frame: another exclusive child window may still be closing, and Godot refuses
 	// to show a second exclusive window in the same frame.
-	MessageQueue::get_singleton()->push_callable(callable_mp(singleton, &GDScriptSnippetEditor::_open_deferred));
+	MessageQueue::get_singleton()->push_callable(callable_mp(editor, &GDScriptSnippetEditor::_open_deferred));
 }
 
 Window *GDScriptSnippetEditor::_get_host_window() {
@@ -584,6 +597,12 @@ void GDScriptSnippetEditor::_on_switch_confirm_cancelled() {
 GDScriptSnippetEditor::GDScriptSnippetEditor() {
 	ERR_FAIL_COND(singleton != nullptr);
 	singleton = this;
+
+	// The singleton points at the live window: it is assigned here and cleared by
+	// the tree_exiting handler (wired in open_snippets_editor() after
+	// construction, because connecting to inherited Node signals before the
+	// object's post-initialization cannot resolve them) and by the destructor.
+	// open_snippets_editor() also re-anchors it after a reparent.
 
 	set_title(TTRC("Code Snippets"));
 	set_min_size(Size2i(860, 520));

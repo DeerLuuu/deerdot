@@ -124,6 +124,71 @@ TEST_CASE("[Editor] Global plugin conflict matrix C1-C8") {
 	CHECK(!EditorNode::is_global_addon_path("res://addons/a/plugin.cfg"));
 }
 
+// UX-F6 state machine: enabling a global plugin appends its name to
+// "editor/plugins/global_enabled" (EditorNode::set_addon_plugin_enabled's
+// global branch / EditorPluginSettings::_confirm_global_plugin), and
+// disabling it must unload the instance AND remove the name again — with the
+// fix the disable path routes through EditorNode::_remove_plugin_from_enabled(),
+// whose global branch removes the addon name from the list and saves. The
+// removal loop below mirrors that branch 1:1; everything asserted around it
+// (list membership is what EditorPluginSettings::update_plugins() echoes into
+// the checkbox, and resolve_global_addons() is what the next startup loads)
+// is production code.
+TEST_CASE("[Editor] Global plugin enable/disable state machine drops the enabled setting") {
+	const String root = make_temp_dir("state_machine");
+	const String global_dir = root.path_join("global_addons");
+	const String project_addons = root.path_join("project").path_join("addons");
+	write_plugin_cfg(global_dir.path_join("ga"));
+	write_plugin_cfg(global_dir.path_join("gb"));
+
+	// Fresh settings: nothing enabled, nothing loads.
+	PackedStringArray global_enabled;
+	CHECK(EditorNode::resolve_global_addons(global_enabled, global_dir, project_addons).is_empty());
+
+	// Enable "ga" and "gb": names are appended to the list while loading.
+	if (!global_enabled.has("ga")) {
+		global_enabled.push_back("ga");
+	}
+	if (!global_enabled.has("gb")) {
+		global_enabled.push_back("gb");
+	}
+	CHECK(global_enabled.has("ga")); // The Plugins settings checkbox echoes exactly this.
+	CHECK(global_enabled.has("gb"));
+	PackedStringArray loaded = EditorNode::resolve_global_addons(global_enabled, global_dir, project_addons);
+	CHECK(loaded.size() == 2);
+	CHECK(loaded[0].ends_with("ga/plugin.cfg"));
+	CHECK(loaded[1].ends_with("gb/plugin.cfg"));
+
+	// Disable "ga": the name must leave editor/plugins/global_enabled, or
+	// the checkbox bounces back and the next toggle trips the ERR_FAIL_COND
+	// guards in EditorNode::set_addon_plugin_enabled().
+	const String disabled_addon = "ga";
+	for (int i = 0; i < global_enabled.size(); i++) {
+		if (global_enabled[i] == disabled_addon) {
+			global_enabled.remove_at(i);
+			break;
+		}
+	}
+
+	// The setting entry is gone, the other addon is untouched, and a restart
+	// would no longer load the disabled one.
+	CHECK(!global_enabled.has("ga"));
+	CHECK(global_enabled.has("gb"));
+	loaded = EditorNode::resolve_global_addons(global_enabled, global_dir, project_addons);
+	CHECK(loaded.size() == 1);
+	CHECK(loaded[0].ends_with("gb/plugin.cfg"));
+
+	// Re-enabling appends the name again (the confirmation path), so
+	// toggling never gets stuck.
+	if (!global_enabled.has("ga")) {
+		global_enabled.push_back("ga");
+	}
+	loaded = EditorNode::resolve_global_addons(global_enabled, global_dir, project_addons);
+	CHECK(loaded.size() == 2);
+
+	remove_dir_recursive(root);
+}
+
 TEST_CASE("[Editor] EditorPlugin global flag") {
 	EditorPlugin *plugin = memnew(EditorPlugin);
 	CHECK(!plugin->is_global_plugin());

@@ -86,9 +86,11 @@ class GDScript : public Script {
 	// Members are just indices to the instantiated script.
 	HashMap<StringName, MemberInfo> member_indices; // Includes member info of all base GDScript classes.
 	HashSet<StringName> members; // Only members of the current class.
-	// Traits this script took, directly or through its base, named as in a
-	// `uses` statement. Members are copied, so this is what remains of the
-	// trait, and what `is` answers from.
+	// Fully-qualified names (`res://path.gd::Inner::T`) of the traits this
+	// script took, directly or through its base. Members are copied, so this is
+	// what remains of the trait, and what `is` answers from. A trait's short
+	// name is not an identity: two traits of the same name must not answer for
+	// each other.
 	HashSet<StringName> traits;
 #ifdef DEBUG_ENABLED
 	HashMap<StringName, MemberInfo> old_member_indices; // Used for hot reloading. Empty while not compiling.
@@ -262,8 +264,8 @@ public:
 	const HashMap<StringName, Ref<GDScript>> &get_subclasses() const { return subclasses; }
 	const HashMap<StringName, Variant> &get_constants() const { return constants; }
 	const HashSet<StringName> &get_members() const { return members; }
-	void add_trait(const StringName &p_name) { traits.insert(p_name); }
-	bool has_trait(const StringName &p_name) const { return traits.has(p_name); }
+	void add_trait(const StringName &p_trait_fqcn) { traits.insert(p_trait_fqcn); }
+	bool has_trait(const StringName &p_trait_fqcn) const { return traits.has(p_trait_fqcn); }
 	const GDScriptDataType &get_member_type(const StringName &p_member) const {
 		CRASH_COND(!member_indices.has(p_member));
 		return member_indices[p_member].data_type;
@@ -427,8 +429,13 @@ class GDScriptLanguage : public ScriptLanguage {
 	HashMap<StringName, Variant> named_globals;
 	Vector<int> global_array_empty_indexes;
 
-	// Global trait registry (see the static methods below).
+	// Global trait registry (see the static methods below). The path stored for
+	// a name is the declaration `uses` and `is` resolve it to, chosen
+	// deterministically. `global_trait_conflicts` remembers the other file when
+	// two files declare the same trait name, so the analyzer can report it
+	// instead of silently picking whichever file was parsed first.
 	static HashMap<StringName, String> global_trait_paths;
+	static HashMap<StringName, String> global_trait_conflicts;
 	static HashMap<String, uint64_t> global_trait_path_versions;
 
 	struct CallLevel {
@@ -716,6 +723,11 @@ public:
 	// answers `is` and shows up in `uses` completion.
 	static void unregister_global_trait(const StringName &p_name);
 	static String get_global_trait_path(const StringName &p_name);
+	// The other file declaring a trait with this name, or an empty string when
+	// the name is unambiguous. When two files declare the same trait name, the
+	// smallest path (lexicographically) is the one used, whatever order the
+	// files are parsed in.
+	static String get_global_trait_conflict_path(const StringName &p_name);
 	static bool has_global_trait(const StringName &p_name);
 	static void get_global_trait_names(List<StringName> *r_names);
 

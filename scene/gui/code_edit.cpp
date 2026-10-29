@@ -2605,6 +2605,14 @@ void CodeEdit::confirm_code_completion(bool p_replace) {
 		return;
 	}
 
+	// Defensive: an option that inserts nothing has no effect, and reading
+	// "insert_text[insert_text.length() - 1]" below would index out of bounds
+	// for the empty string (audit B6/S-F2). Return without consuming the
+	// completion so another option can be picked.
+	if (code_completion_options[code_completion_current_selected].insert_text.is_empty()) {
+		return;
+	}
+
 	char32_t caret_last_completion_char = 0;
 	begin_complex_operation();
 	begin_multicaret_edit();

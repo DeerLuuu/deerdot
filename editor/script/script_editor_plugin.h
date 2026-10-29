@@ -153,6 +153,8 @@ class DocumentOutline : public VBoxContainer {
 	// returns the item the member itself hangs under.
 	TreeItem *_get_group_item(const Vector<String> &p_groups, HashMap<String, TreeItem *> &r_parents, const Color &p_disabled_color);
 	void _tree_selected();
+	// Deferred cross-file jump to a trait member's declaration.
+	void _goto_declaration(const String &p_path, int p_line);
 
 protected:
 	void _notification(int p_what);
@@ -294,10 +296,11 @@ class DocumentEditorContainer : public MarginContainer {
 	// the primary pane. Any pane can be split until MAX_PANES is reached.
 	LocalVector<TabContainer *> panes;
 	enum { MAX_PANES = 4 };
-	// The panes only exchange tabs with each other: the editor's docks use
-	// group 1, and sharing a group with them would let documents be dragged
-	// out of the script editor into a dock.
-	enum { PANES_REARRANGE_GROUP = 2718 };
+	// The panes of one container may exchange tabs with each other, but never
+	// with the editor's docks, the FindInFiles panel or the other
+	// DocumentEditorContainer (the Shader editor's). Every container therefore
+	// takes its own rearrange group, handed out at construction.
+	int panes_rearrange_group = PANES_REARRANGE_GROUP_BASE;
 
 	// Area of the editor where a drop is offered, highlighted by the overlay.
 	enum DropZone {
@@ -447,6 +450,9 @@ class DocumentEditorContainer : public MarginContainer {
 	TabContainer *_active_pane_container() const;
 	TabContainer *_pane_of(Control *p_editor) const;
 	LocalVector<Control *> _get_all_pane_editors() const;
+	// Every open document: the pane documents plus the ones hosted in popout
+	// windows. Saving, unsaved tracking and layout persistence all use this.
+	LocalVector<Control *> _get_all_documents() const;
 	void _activate_document(Control *p_editor, bool p_focus);
 	void _focus_changed(Node *p_node);
 	void _go_to_tab(int p_idx, bool p_save_history = false);
@@ -531,6 +537,9 @@ class DocumentEditorContainer : public MarginContainer {
 	// The pending tab is held by id, since the pane it came from can be dropped
 	// while the drag is still going.
 	LocalVector<ObjectID> popout_windows;
+	// The documents those windows host. They are not in any pane, but they are
+	// still open documents; _get_all_documents() combines both sets.
+	LocalVector<ObjectID> popout_editors;
 	ObjectID pending_popout_pane;
 	ObjectID pending_popout_editor;
 
@@ -551,6 +560,8 @@ class DocumentEditorContainer : public MarginContainer {
 	void _return_popout(Window *p_window, ObjectID p_target_pane = ObjectID());
 	void _on_popout_close_requested(Window *p_window);
 	void _update_popout_windows();
+	// Reopens the popped-out documents recorded in a saved window layout.
+	void _restore_popout_windows(const Ref<ConfigFile> &p_layout);
 	void _request_close_tab(TabContainer *p_pane, int p_idx);
 	void _move_tab_to_pane(TabContainer *p_from, int p_index, TabContainer *p_to);
 	void _check_split_pane_empty();
@@ -575,6 +586,44 @@ class DocumentEditorContainer : public MarginContainer {
 
 public:
 	static Dictionary _filter_layout_to_structure(const Dictionary &p_layout);
+
+	// Item ids of the layout presets submenu. Saved layouts occupy
+	// [LAYOUT_PRESET_ID_BASE, LAYOUT_PRESET_ID_BASE + count). The
+	// structure-only check item must stay positive and below that segment:
+	// PopupMenu::activate_item() replaces negative ids with the item index in
+	// the id_pressed signal, which would make its callback unreachable.
+	static constexpr int LAYOUT_PRESET_ID_BASE = 200000;
+	static constexpr int LAYOUT_STRUCTURE_ONLY_ID = LAYOUT_PRESET_ID_BASE - 1;
+
+	// Rearrange groups are handed out per container (see panes_rearrange_group)
+	// so documents cannot be dragged between two editors or into a dock.
+	static constexpr int PANES_REARRANGE_GROUP_BASE = 2718;
+	static int _allocate_panes_rearrange_group();
+
+	// Source validation for document tab drags. The payload must be a
+	// tab-container tab and the source container must be one of the given panes:
+	// dock tabs and FindInFiles hits use the same payload type but belong to
+	// other containers, and must not be moved (or later closed) here.
+	static TabContainer *_get_tab_drag_source(const Node *p_root, const Variant &p_data);
+	static bool _is_tab_drag_from_panes(const LocalVector<TabContainer *> &p_panes, const Node *p_root, const Variant &p_data);
+	// Whether the control is a document this container owns (script, text and
+	// Shader editors, and help pages) rather than a tab borrowed from a dock or
+	// from the search panel.
+	static bool _is_document_control(const Control *p_control);
+	// Collects the document controls of the given panes with the pane and tab
+	// index each belongs to; borrowed controls are skipped so the lists stay
+	// aligned and no title is written to the wrong tab.
+	static void _collect_document_controls(const LocalVector<TabContainer *> &p_panes, LocalVector<Control *> &r_editors, LocalVector<TabContainer *> &r_owners, LocalVector<int> &r_owner_indices);
+	// The "all documents" set: pane documents plus the ones hosted in popout
+	// windows, resolved by id so a window or document that went away is skipped.
+	static void _collect_document_editors(const LocalVector<TabContainer *> &p_panes, const LocalVector<ObjectID> &p_popout_editors, LocalVector<Control *> &r_editors);
+	// Unsaved documents of that set, by document name and by resource path: this
+	// is what the quit prompt and File > Save All consume.
+	static PackedStringArray _collect_unsaved_scripts(const LocalVector<TabContainer *> &p_panes, const LocalVector<ObjectID> &p_popout_editors);
+	static PackedStringArray _collect_unsaved_files(const LocalVector<TabContainer *> &p_panes, const LocalVector<ObjectID> &p_popout_editors);
+	// Serializes the popped-out documents for the window layout: each entry keeps
+	// the document path (or the help class) and the window rect.
+	static Array _serialize_popout_documents(const LocalVector<ObjectID> &p_popout_editors);
 
 private:
 	void _show_layout_delete_dialog();
@@ -671,6 +720,11 @@ public:
 
 	_FORCE_INLINE_ bool edit(const Ref<Resource> &p_resource, bool p_grab_focus = true) { return edit(p_resource, -1, 0, p_grab_focus); }
 	bool edit(const Ref<Resource> &p_resource, int p_line, int p_col, bool p_grab_focus = true);
+
+	// Hides the sidebar container when there is nothing to show in it (for
+	// example in the shader editor, which has no member outline nor help index).
+	// Whether the user wants the sidebar is kept in the project metadata.
+	void update_sidebar_visibility(bool p_has_content);
 
 	Control *get_active_editor() const;
 	Vector<Control *> get_all_editors() const;

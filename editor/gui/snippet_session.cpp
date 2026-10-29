@@ -76,13 +76,24 @@ void SnippetSession::arm(const String &p_expanded_text, const Vector<SnippetTabS
 	if (p_stops.is_empty()) {
 		return;
 	}
+	if (p_expanded_text.is_empty()) {
+		// A zero-length candidate matches the empty prefix in front of the caret
+		// unconditionally, so any later text change would wrongly start a
+		// session and swallow the next Tab (audit B6/S-F2).
+		return;
+	}
 	PendingSnippet candidate;
 	candidate.text = p_expanded_text;
 	candidate.stops = p_stops;
-	if (pending.size() >= 8) {
-		pending.remove_at(0);
-	}
+	// Candidates are scoped to the completion request that armed them (callers
+	// clear the list first), so none may be dropped here: a snippet whose
+	// candidate went missing would silently lose its Tab navigation (audit
+	// H8/S-F4).
 	pending.push_back(candidate);
+}
+
+void SnippetSession::clear_pending() {
+	pending.clear();
 }
 
 Variant SnippetSession::encode_stops(const Vector<SnippetTabStop> &p_stops) {
@@ -345,42 +356,111 @@ void SnippetSession::_on_text_changed() {
 	if (!active || navigating) {
 		return;
 	}
+	if (snapshot.is_empty()) {
+		// Defensive: begin() with no stops never took a snapshot to compare
+		// against, so there is nothing to track yet.
+		_take_snapshot();
+		return;
+	}
 
 	const String text = code_edit->get_text();
 	const PackedStringArray current_lines = text.split("\n");
 
-	// Find the first line that changed to compute shift amounts for the
-	// stops after the edit.
-	int first = 0;
-	while (first < snapshot.size() && first < current_lines.size() && snapshot[first] == current_lines[first]) {
-		first++;
-	}
-	if (first >= snapshot.size() && first >= current_lines.size()) {
-		return;
+	// Locate the edit exactly: everything between the last common character
+	// before it and the first common character after it was inserted, removed
+	// or replaced. The previous line-based approximation shifted every stop on
+	// the changed line by the whole line's length delta and left stops on that
+	// line untouched when the edit added or removed a newline (audit H7/S-F3).
+	const String previous_text = String("\n").join(snapshot);
+	if (previous_text == text) {
+		return; // Only the caret moved.
 	}
 
-	const int line_delta = current_lines.size() - snapshot.size();
-	const int col_delta = (first < snapshot.size() && first < current_lines.size())
-			? current_lines[first].length() - snapshot[first].length()
-			: 0;
+	const int previous_length = previous_text.length();
+	const int current_length = text.length();
+	const int shared_length = MIN(previous_length, current_length);
 
-	for (SnippetTabStop &stop : stops) {
-		if (stop.start_line > first) {
-			stop.start_line += line_delta;
-			stop.end_line += line_delta;
-		} else if (stop.start_line == first && line_delta == 0) {
-			stop.start_col += col_delta;
-			stop.end_col += col_delta;
+	int prefix = 0;
+	while (prefix < shared_length && previous_text[prefix] == text[prefix]) {
+		prefix++;
+	}
+	int suffix = 0;
+	while (suffix < shared_length - prefix &&
+			previous_text[previous_length - 1 - suffix] == text[current_length - 1 - suffix]) {
+		suffix++;
+	}
+	const int replaced = previous_length - prefix - suffix; // Characters removed or replaced.
+	const int inserted = current_length - prefix - suffix;
+	const int delta = inserted - replaced;
+
+	// Offsets before the edit keep their value, offsets after it move by the
+	// length delta, and offsets inside the replaced range collapse to the edit
+	// start (the text they pointed into no longer exists).
+	auto map_offset = [&](int p_offset) {
+		if (p_offset <= prefix) {
+			return p_offset;
+		}
+		if (p_offset >= prefix + replaced) {
+			return p_offset + delta;
+		}
+		return prefix;
+	};
+
+	// Line start offsets, used to convert stop positions to text offsets and
+	// the mapped offsets back to positions.
+	Vector<int> previous_line_starts;
+	previous_line_starts.resize(snapshot.size());
+	{
+		int offset = 0;
+		for (int i = 0; i < snapshot.size(); i++) {
+			previous_line_starts.write[i] = offset;
+			offset += snapshot[i].length() + 1;
+		}
+	}
+	Vector<int> current_line_starts;
+	current_line_starts.resize(current_lines.size());
+	{
+		int offset = 0;
+		for (int i = 0; i < current_lines.size(); i++) {
+			current_line_starts.write[i] = offset;
+			offset += current_lines[i].length() + 1;
 		}
 	}
 
-	// The current stop grows or shrinks with the edit: follow the caret.
+	auto to_offset = [&](int p_line, int p_col) {
+		const int line = CLAMP(p_line, 0, snapshot.size() - 1);
+		return previous_line_starts[line] + CLAMP(p_col, 0, snapshot[line].length());
+	};
+	auto to_position = [&](int p_offset, int &r_line, int &r_col) {
+		int line = 0;
+		while (line + 1 < current_line_starts.size() && current_line_starts[line + 1] <= p_offset) {
+			line++;
+		}
+		r_line = line;
+		r_col = p_offset - current_line_starts[line];
+	};
+
+	for (SnippetTabStop &stop : stops) {
+		int start_line = 0;
+		int start_col = 0;
+		int end_line = 0;
+		int end_col = 0;
+		to_position(map_offset(to_offset(stop.start_line, stop.start_col)), start_line, start_col);
+		to_position(map_offset(to_offset(stop.end_line, stop.end_col)), end_line, end_col);
+		stop.start_line = start_line;
+		stop.start_col = start_col;
+		stop.end_line = end_line;
+		stop.end_col = end_col;
+	}
+
+	// The current stop grows or shrinks with the edit: its start stays where it
+	// was, only the end follows the caret.
 	if (current >= 0 && current < stops.size()) {
 		stops.write[current].end_line = code_edit->get_caret_line();
 		stops.write[current].end_col = code_edit->get_caret_column();
 	}
 
-	// The shifts above only follow a local edit. If they left a stop outside the
+	// The mapping above only follows a local edit. If it left a stop outside the
 	// text (the snippet, or part of it, was deleted or replaced), navigating to
 	// the closest place in range would land somewhere unrelated to the snippet,
 	// so the session ends instead of guessing.
@@ -410,6 +490,16 @@ void SnippetSession::_on_text_set() {
 
 void SnippetSession::_on_caret_changed() {
 	if (!active || navigating) {
+		return;
+	}
+	// The editor defers both text_changed and caret_changed, and a caret_changed
+	// queued before the edit (for example by _apply_stop when the session
+	// begins) is emitted first. It still describes the old text, so checking it
+	// against the old stops could end the session even though the edit kept the
+	// caret inside the placeholder (audit H7/S-F3). The pending text_changed
+	// updates the stops and adopts the live caret as the current stop's end, so
+	// the stale event is ignored here.
+	if (code_edit->get_version() != last_version) {
 		return;
 	}
 	if (current < 0 || current >= stops.size()) {

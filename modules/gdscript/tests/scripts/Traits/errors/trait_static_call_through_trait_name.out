@@ -1,0 +1,2 @@
+GDTEST_ANALYZER_ERROR
+>> ERROR at line 11: Cannot call the function "make()" of trait "T" directly because a trait has no instance of its own. Call it on a class that uses this trait.

@@ -1,0 +1,9 @@
+GDTEST_OK
+~~ WARNING at line 27: (RETURN_VALUE_DISCARDED) The function "connect()" returns a value that will be discarded if not used.
+~~ WARNING at line 35: (RETURN_VALUE_DISCARDED) The function "connect()" returns a value that will be discarded if not used.
+100
+42
+42
+7
+7
+7

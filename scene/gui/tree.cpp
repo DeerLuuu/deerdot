@@ -2444,7 +2444,9 @@ int Tree::draw_item(const Point2i &p_pos, const Point2 &p_draw_ofs, const Size2 
 			}
 
 			StringName anim_id = itos(p_item->get_instance_id());
-			StyleBox::begin_animation_group(anim_id);
+			if (stylebox_animations_enabled) {
+				StyleBox::begin_animation_group(anim_id);
+			}
 			if (should_draw_row_rect) {
 				if (p_item->cells[0].selected || is_row_hovered) {
 					const Rect2 content_rect = _get_content_rect();
@@ -2514,7 +2516,9 @@ int Tree::draw_item(const Point2i &p_pos, const Point2 &p_draw_ofs, const Size2 
 					p_item->cells.write[i].focus_rect = Rect2(r.position, r.size);
 				}
 			}
-			StyleBox::end_animation_group();
+			if (stylebox_animations_enabled) {
+				StyleBox::end_animation_group();
+			}
 
 			if (theme_cache.draw_guides) {
 				Rect2 r = convert_rtl_rect(cell_rect);
@@ -2764,7 +2768,9 @@ int Tree::draw_item(const Point2i &p_pos, const Point2 &p_draw_ofs, const Size2 
 				ofs += item_width + buttons_width;
 			}
 
-			StyleBox::begin_animation_group("cursor");
+			if (stylebox_animations_enabled) {
+				StyleBox::begin_animation_group("cursor");
+			}
 			if (select_mode == SELECT_MULTI && selected_item == p_item && selected_col == i) {
 				cell_rect = convert_rtl_rect(cell_rect);
 				if (has_focus(true)) {
@@ -5430,7 +5436,9 @@ void Tree::_notification(int p_what) {
 			if (root && get_size().x > 0 && get_size().y > 0) {
 				int self_height = 0; // Just to pass a reference, we don't need the root's `self_height`.
 				draw_item(Point2(), draw_ofs, draw_size, root, self_height, content_ci);
-				StyleBox::end_animation_group("cursor");
+				if (stylebox_animations_enabled) {
+					StyleBox::end_animation_group("cursor");
+				}
 
 				// Draw drop indicator.
 				if (drop_mode_flags && drop_mode_over) {
@@ -7434,6 +7442,18 @@ void Tree::set_allow_reselect(bool p_allow) {
 
 bool Tree::get_allow_reselect() const {
 	return allow_reselect;
+}
+
+void Tree::set_stylebox_animations_enabled(bool p_enabled) {
+	if (stylebox_animations_enabled == p_enabled) {
+		return;
+	}
+	stylebox_animations_enabled = p_enabled;
+	queue_redraw();
+}
+
+bool Tree::get_stylebox_animations_enabled() const {
+	return stylebox_animations_enabled;
 }
 
 void Tree::set_allow_search(bool p_allow) {

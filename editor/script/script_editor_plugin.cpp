@@ -696,6 +696,17 @@ void DocumentOutline::_notification(int p_what) {
 	}
 }
 
+// Opens the file declaring a trait-provided member at its declaration line.
+// Deferred from _tree_selected(): activating another document refreshes the
+// outline, which clears the tree whose item_selected signal is still being
+// emitted, so the jump must happen after the signal unwinds.
+void DocumentOutline::_goto_declaration(const String &p_path, int p_line) {
+	Ref<Resource> declaration_resource = ResourceLoader::load(p_path);
+	if (declaration_resource.is_valid()) {
+		document_editor_container->edit(declaration_resource, p_line, 0);
+	}
+}
+
 void DocumentOutline::_tree_selected() {
 	if (updating_outline) {
 		return;
@@ -710,23 +721,58 @@ void DocumentOutline::_tree_selected() {
 	}
 
 	Control *active_editor = document_editor_container->get_active_editor();
-	int line = selected->get_metadata(0);
-	if (line < 0) {
+
+	// A script member is stored as an int line. A member copied from a trait
+	// uses a dictionary instead, which also names the file and line declaring
+	// it, so clicking the entry can open the trait's own source.
+	const Variant entry_metadata = selected->get_metadata(0);
+	int line = -1;
+	String declaration_path;
+	int declaration_line = -1;
+	if (entry_metadata.get_type() == Variant::DICTIONARY) {
+		const Dictionary meta = entry_metadata;
+		line = meta.get("line", -1);
+		declaration_path = meta.get("declaration_path", String());
+		declaration_line = meta.get("declaration_line", -1);
+	} else {
+		line = entry_metadata.operator int64_t();
+	}
+	if (line < 0 && declaration_line < 0) {
 		return;
 	}
+
 	if (TextEditorBase *teb = Object::cast_to<TextEditorBase>(active_editor)) {
-		// An entry's line belongs to the document it is listed for: a member
-		// copied from a trait points at the `uses` statement that brought it in,
-		// not at the line it is declared on in the trait's own file. An entry
-		// whose line this document does not have is not worth jumping to: the
-		// caret would be clamped to the last line and land somewhere unrelated.
+		const String current_path = teb->get_edited_resource().is_valid() ? teb->get_edited_resource()->get_path() : String();
+		if (declaration_line >= 0) {
+			if (declaration_path.is_empty() || declaration_path == current_path) {
+				// The trait is declared in this very document (nested or file-level
+				// trait, or a same-file global): jump straight to the declaration.
+				line = declaration_line;
+			} else {
+				// The declaration lives in another file (a trait from a global
+				// script). Open that file at the declaration line. This must be
+				// deferred: edit() re-activates a document, which refreshes this
+				// outline and clears the very tree whose item_selected signal is
+				// still being emitted - freeing the TreeItem underneath the
+				// emission crashed the editor.
+				callable_mp(this, &DocumentOutline::_goto_declaration)
+						.bind(declaration_path, declaration_line)
+						.call_deferred();
+				return;
+			}
+		}
+
+		// The line must exist in this document: jumping past the last line would
+		// clamp the caret somewhere unrelated.
 		CodeTextEditor *code_editor = teb->get_code_editor();
-		if (code_editor == nullptr || line >= code_editor->get_text_editor()->get_line_count()) {
+		if (code_editor == nullptr || line < 0 || line >= code_editor->get_text_editor()->get_line_count()) {
 			return;
 		}
 		teb->goto_line_centered(line);
 	} else if (EditorHelp *eh = Object::cast_to<EditorHelp>(active_editor)) {
-		eh->scroll_to_section(line);
+		if (line >= 0) {
+			eh->scroll_to_section(line);
+		}
 	}
 }
 
@@ -841,6 +887,33 @@ TreeItem *DocumentOutline::_get_group_item(const Vector<String> &p_groups, HashM
 	return parent;
 }
 
+// The GDScript editor language appends the member's documentation, the path of
+// the file declaring it and its declaration line to each outline entry (see
+// EditorLanguage::MEMBER_ENTRY_SEPARATOR and
+// GDScriptEditorLanguage::validate()).
+static String _outline_entry_base(const String &p_entry) {
+	return p_entry.get_slicec(EditorLanguage::MEMBER_ENTRY_SEPARATOR, 0);
+}
+
+// Applies the optional parts of an outline entry to its tree item: the doc
+// comment becomes a tooltip, and a member copied from a trait remembers the
+// file and line that declare it, so a click can go there.
+static void _set_member_item_extras(TreeItem *p_item, const String &p_entry) {
+	const String doc = p_entry.get_slicec(EditorLanguage::MEMBER_ENTRY_SEPARATOR, 1);
+	if (!doc.is_empty()) {
+		p_item->set_tooltip_text(0, doc);
+	}
+
+	const String declaration_path = p_entry.get_slicec(EditorLanguage::MEMBER_ENTRY_SEPARATOR, 2);
+	if (!declaration_path.is_empty()) {
+		Dictionary meta;
+		meta["line"] = p_item->get_metadata(0);
+		meta["declaration_path"] = declaration_path;
+		meta["declaration_line"] = p_entry.get_slicec(EditorLanguage::MEMBER_ENTRY_SEPARATOR, 3).to_int() - 1;
+		p_item->set_metadata(0, meta);
+	}
+}
+
 void DocumentOutline::update_outline() {
 	String selected;
 	if (tree->is_anything_selected()) {
@@ -870,13 +943,13 @@ void DocumentOutline::update_outline() {
 
 		if (filter_text.is_empty()) {
 			for (const String &function_name : functions) {
-				if (!_is_kind_visible(function_name.get_slicec(':', 2))) {
+				if (!_is_kind_visible(_outline_entry_base(function_name).get_slicec(':', 2))) {
 					continue;
 				}
 
 				// Organize functions inside subclasses and traits: the groups are
 				// every part of the name but the member itself.
-				String name = function_name.get_slicec(':', 0);
+				String name = _outline_entry_base(function_name).get_slicec(':', 0);
 				Vector<String> groups = name.split(".");
 				const int last = groups.size() - 1;
 				name = groups[last];
@@ -885,10 +958,11 @@ void DocumentOutline::update_outline() {
 
 				TreeItem *ti = tree->create_item(parent);
 				ti->set_text(0, name);
-				ti->set_icon(0, _get_member_icon(function_name.get_slicec(':', 2)));
-				int line = function_name.get_slicec(':', 1).to_int() - 1;
+				ti->set_icon(0, _get_member_icon(_outline_entry_base(function_name).get_slicec(':', 2)));
+				int line = _outline_entry_base(function_name).get_slicec(':', 1).to_int() - 1;
 				ti->set_metadata(0, line);
 				ti->set_meta("function", function_name);
+				_set_member_item_extras(ti, function_name);
 				if (selected == function_name) {
 					ti->select(0);
 				}
@@ -897,11 +971,11 @@ void DocumentOutline::update_outline() {
 			PackedStringArray search_names;
 			PackedStringArray searched;
 			for (const String &function_name : functions) {
-				if (!_is_kind_visible(function_name.get_slicec(':', 2))) {
+				if (!_is_kind_visible(_outline_entry_base(function_name).get_slicec(':', 2))) {
 					continue;
 				}
 				searched.push_back(function_name);
-				search_names.append(function_name.get_slicec(':', 0));
+				search_names.append(_outline_entry_base(function_name).get_slicec(':', 0));
 			}
 
 			FuzzySearch fuzzy;
@@ -913,7 +987,7 @@ void DocumentOutline::update_outline() {
 
 				// Organize functions inside subclasses and traits: the groups are
 				// every part of the name but the member itself.
-				String name = function_name.get_slicec(':', 0);
+				String name = _outline_entry_base(function_name).get_slicec(':', 0);
 				Vector<String> groups = name.split(".");
 				const int last = groups.size() - 1;
 				name = groups[last];
@@ -922,10 +996,11 @@ void DocumentOutline::update_outline() {
 
 				TreeItem *ti = tree->create_item(parent);
 				ti->set_text(0, name);
-				ti->set_icon(0, _get_member_icon(function_name.get_slicec(':', 2)));
-				int line = function_name.get_slicec(':', 1).to_int() - 1;
+				ti->set_icon(0, _get_member_icon(_outline_entry_base(function_name).get_slicec(':', 2)));
+				int line = _outline_entry_base(function_name).get_slicec(':', 1).to_int() - 1;
 				ti->set_metadata(0, line);
 				ti->set_meta("function", function_name);
+				_set_member_item_extras(ti, function_name);
 				if (selected == function_name) {
 					ti->select(0);
 				}
@@ -966,6 +1041,8 @@ void DocumentOutline::update_visibility() {
 	} else if (tree->has_theme_font_override(SceneStringName(font))) {
 		tree->remove_theme_font_override(SceneStringName(font));
 	}
+
+	document_editor_container->update_sidebar_visibility(members_overview_visible || help_overview_visible);
 }
 
 DocumentOutline::DocumentOutline(DocumentEditorContainer *p_document_editor_container) {
@@ -1044,7 +1121,7 @@ void DocumentEditorContainer::_goto_script_line(Ref<RefCounted> p_script, int p_
 void DocumentEditorContainer::_change_execution(Ref<RefCounted> p_script, int p_line, bool p_set) {
 	Ref<Script> scr = Object::cast_to<Script>(*p_script);
 	if (scr.is_valid() && (scr->has_source_code() || scr->get_path().is_resource_file())) {
-		for (Control *editor : _get_all_pane_editors()) {
+		for (Control *editor : _get_all_documents()) {
 			if (TextEditorBase *teb = Object::cast_to<TextEditorBase>(editor)) {
 				if ((scr.is_valid() && teb->get_edited_resource() == p_script) || teb->get_edited_resource()->get_path() == scr->get_path()) {
 					if (p_set) {
@@ -1062,7 +1139,7 @@ void DocumentEditorContainer::_set_breakpoint(Ref<RefCounted> p_script, int p_li
 	Ref<Script> scr = Object::cast_to<Script>(*p_script);
 	if (scr.is_valid() && (scr->has_source_code() || scr->get_path().is_resource_file())) {
 		// Update if open.
-		for (Control *editor : _get_all_pane_editors()) {
+		for (Control *editor : _get_all_documents()) {
 			CodeEditorBase *ceb = Object::cast_to<CodeEditorBase>(editor);
 			if (ceb && ceb->get_edited_resource()->get_path() == scr->get_path()) {
 				ceb->set_breakpoint(p_line, p_enabled);
@@ -1091,7 +1168,7 @@ void DocumentEditorContainer::_set_breakpoint(Ref<RefCounted> p_script, int p_li
 }
 
 void DocumentEditorContainer::_clear_breakpoints() {
-	for (Control *editor : _get_all_pane_editors()) {
+	for (Control *editor : _get_all_documents()) {
 		if (CodeEditorBase *ceb = Object::cast_to<CodeEditorBase>(editor)) {
 			ceb->clear_breakpoints();
 		}
@@ -1185,14 +1262,15 @@ void DocumentEditorContainer::_go_to_tab(int p_idx, bool p_save_history) {
 }
 
 // Configures a pane for side-by-side editing: visible tab bar, per-tab close
-// buttons and tabs that can be dragged onto the other pane. Panes sharing the
-// same rearrange group exchange tabs (with their contents) natively.
+// buttons and tabs that can be dragged onto the other pane. Only the panes of
+// this container share its rearrange group, so tabs (with their contents) move
+// between them natively but never leave for another editor or a dock.
 void DocumentEditorContainer::_setup_pane(TabContainer *p_pane) {
 	ERR_FAIL_NULL(p_pane);
 
 	p_pane->set_tabs_visible(true);
 	p_pane->set_drag_to_rearrange_enabled(true);
-	p_pane->set_tabs_rearrange_group(PANES_REARRANGE_GROUP);
+	p_pane->set_tabs_rearrange_group(panes_rearrange_group);
 
 	p_pane->connect("tab_selected", callable_mp(this, &DocumentEditorContainer::_pane_tab_selected).bind(p_pane));
 	p_pane->connect("tab_changed", callable_mp(this, &DocumentEditorContainer::_pane_tab_changed).bind(p_pane));
@@ -1327,31 +1405,36 @@ void DocumentEditorContainer::_show_tab_context_menu(int p_tab, TabContainer *p_
 // Takes the document of a tab out of its pane and gives it a window of its
 // own. The pane it came from is dropped if it is left empty.
 void DocumentEditorContainer::_popout_editor(TabContainer *p_pane, int p_index) {
-	if (p_pane == nullptr || p_index < 0 || p_index >= p_pane->get_tab_count()) {
+	if (p_pane == nullptr || _pane_index(p_pane) < 0 || p_index < 0 || p_index >= p_pane->get_tab_count()) {
 		return;
 	}
 
 	Control *editor = p_pane->get_tab_control(p_index);
-	if (editor == nullptr) {
+	if (editor == nullptr || !_is_document_control(editor)) {
+		// Only documents this container owns are moved into a window: a control
+		// borrowed from a dock or the search panel stays where its owner put it.
 		return;
 	}
 
 	const String title = p_pane->get_tab_title(p_index);
 
-	Window *window = memnew(Window);
-	window->set_title(title);
-	window->set_size(Size2i(900, 600));
-	window->set_min_size(Size2i(200, 150));
-	window->set_meta("script_editor_document", true);
-	window->connect("close_requested", callable_mp(this, &DocumentEditorContainer::_on_popout_close_requested).bind(window));
-	add_child(window);
+	// Named popout_window, not window: a local called window would hide
+	// CanvasItem::window (MSVC C4458).
+	Window *popout_window = memnew(Window);
+	popout_window->set_title(title);
+	popout_window->set_size(Size2i(900, 600));
+	popout_window->set_min_size(Size2i(200, 150));
+	popout_window->set_meta("script_editor_document", true);
+	popout_window->connect("close_requested", callable_mp(this, &DocumentEditorContainer::_on_popout_close_requested).bind(popout_window));
+	add_child(popout_window);
 
 	p_pane->remove_child(editor);
-	window->add_child(editor);
+	popout_window->add_child(editor);
 	editor->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
 
-	popout_windows.push_back(window->get_instance_id());
-	window->popup_centered();
+	popout_windows.push_back(popout_window->get_instance_id());
+	popout_editors.push_back(editor->get_instance_id());
+	popout_window->popup_centered();
 
 	_check_split_pane_empty();
 	_update_filenames();
@@ -1400,6 +1483,11 @@ void DocumentEditorContainer::_return_popout(Window *p_window, ObjectID p_target
 		editor->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
 	}
 
+	if (editor != nullptr) {
+		// The document is back in a pane, so it is not hosted by a window anymore.
+		popout_editors.erase(editor->get_instance_id());
+	}
+
 	popout_windows.erase(p_window->get_instance_id());
 	p_window->queue_free();
 
@@ -1408,16 +1496,30 @@ void DocumentEditorContainer::_return_popout(Window *p_window, ObjectID p_target
 }
 
 void DocumentEditorContainer::_update_popout_windows() {
+	// Both lists are held by id: prune the entries that went away without coming
+	// back (the editor is shutting down, or the window was freed elsewhere), so
+	// the "all documents" pass and the layout save never walk stale ids.
+	for (int i = (int)popout_windows.size() - 1; i >= 0; i--) {
+		if (ObjectDB::get_instance(popout_windows[i]) == nullptr) {
+			popout_windows.remove_at(i);
+		}
+	}
+	for (int i = (int)popout_editors.size() - 1; i >= 0; i--) {
+		if (ObjectDB::get_instance(popout_editors[i]) == nullptr) {
+			popout_editors.remove_at(i);
+		}
+	}
+
 	// Window titles follow the documents while they are renamed or saved.
 	for (const ObjectID &window_id : popout_windows) {
-		Window *window = Object::cast_to<Window>(ObjectDB::get_instance(window_id));
-		if (window == nullptr) {
+		Window *popout_window = Object::cast_to<Window>(ObjectDB::get_instance(window_id));
+		if (popout_window == nullptr) {
 			continue;
 		}
 
 		Control *editor = nullptr;
-		for (int i = 0; i < window->get_child_count(); i++) {
-			editor = Object::cast_to<Control>(window->get_child(i));
+		for (int i = 0; i < popout_window->get_child_count(); i++) {
+			editor = Object::cast_to<Control>(popout_window->get_child(i));
 			if (editor != nullptr) {
 				break;
 			}
@@ -1428,7 +1530,7 @@ void DocumentEditorContainer::_update_popout_windows() {
 
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(editor);
 		if (seb != nullptr) {
-			window->set_title(seb->get_document_name());
+			popout_window->set_title(seb->get_document_name());
 		}
 	}
 }
@@ -1804,6 +1906,89 @@ LocalVector<Control *> DocumentEditorContainer::_get_all_pane_editors() const {
 	return editors;
 }
 
+// Popout documents are reached through ids: a window or its document may have
+// gone while the id was stored, and resolving the id yields null then.
+void DocumentEditorContainer::_collect_document_editors(const LocalVector<TabContainer *> &p_panes, const LocalVector<ObjectID> &p_popout_editors, LocalVector<Control *> &r_editors) {
+	LocalVector<TabContainer *> owners;
+	LocalVector<int> owner_indices;
+	_collect_document_controls(p_panes, r_editors, owners, owner_indices);
+
+	for (const ObjectID &editor_id : p_popout_editors) {
+		Control *editor = Object::cast_to<Control>(ObjectDB::get_instance(editor_id));
+		if (editor != nullptr && _is_document_control(editor)) {
+			r_editors.push_back(editor);
+		}
+	}
+}
+
+LocalVector<Control *> DocumentEditorContainer::_get_all_documents() const {
+	// The documents in the panes, plus those living in popout windows: the
+	// latter are not in any TabContainer, but they are the same open documents
+	// for saving, unsaved tracking and layout persistence.
+	LocalVector<Control *> editors;
+	_collect_document_editors(panes, popout_editors, editors);
+	return editors;
+}
+
+PackedStringArray DocumentEditorContainer::_collect_unsaved_scripts(const LocalVector<TabContainer *> &p_panes, const LocalVector<ObjectID> &p_popout_editors) {
+	PackedStringArray unsaved_list;
+	LocalVector<Control *> editors;
+	_collect_document_editors(p_panes, p_popout_editors, editors);
+	for (Control *editor : editors) {
+		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(editor);
+		if (seb && seb->is_unsaved()) {
+			unsaved_list.append(seb->get_document_name());
+		}
+	}
+	return unsaved_list;
+}
+
+PackedStringArray DocumentEditorContainer::_collect_unsaved_files(const LocalVector<TabContainer *> &p_panes, const LocalVector<ObjectID> &p_popout_editors) {
+	PackedStringArray unsaved_list;
+	LocalVector<Control *> editors;
+	_collect_document_editors(p_panes, p_popout_editors, editors);
+	for (Control *editor : editors) {
+		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(editor);
+		if (seb && seb->is_unsaved()) {
+			unsaved_list.append(seb->get_edited_resource()->get_path());
+		}
+	}
+	return unsaved_list;
+}
+
+Array DocumentEditorContainer::_serialize_popout_documents(const LocalVector<ObjectID> &p_popout_editors) {
+	Array popouts;
+	for (const ObjectID &editor_id : p_popout_editors) {
+		Control *editor = Object::cast_to<Control>(ObjectDB::get_instance(editor_id));
+		if (editor == nullptr) {
+			continue;
+		}
+
+		Dictionary info;
+		if (ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(editor)) {
+			Ref<Resource> res = seb->get_edited_resource();
+			if (res.is_null() || res->get_path().is_empty()) {
+				continue; // Nothing to reopen it by, like a pane document without a path.
+			}
+			info["path"] = res->get_path();
+		} else if (EditorHelp *eh = Object::cast_to<EditorHelp>(editor)) {
+			if (eh->get_class().is_empty()) {
+				continue;
+			}
+			info["help"] = eh->get_class();
+		} else {
+			continue;
+		}
+
+		// The window is the document's parent while it is popped out.
+		if (Window *popout_window = Object::cast_to<Window>(editor->get_parent())) {
+			info["rect"] = Rect2i(popout_window->get_position(), popout_window->get_size());
+		}
+		popouts.push_back(info);
+	}
+	return popouts;
+}
+
 void DocumentEditorContainer::_activate_document(Control *p_editor, bool p_focus) {
 	if (restoring_layout) {
 		return;
@@ -1997,17 +2182,75 @@ void DocumentEditorContainer::_merge_all_panes() {
 	document_list->update_list();
 }
 
+int DocumentEditorContainer::_allocate_panes_rearrange_group() {
+	static int next_group = PANES_REARRANGE_GROUP_BASE;
+	return next_group++;
+}
+
+// Resolves the container a tab drag came from. The payload carries the source
+// TabBar's path, which every container can resolve, so the source has to be
+// looked up and then checked against the receiving container's panes.
+TabContainer *DocumentEditorContainer::_get_tab_drag_source(const Node *p_root, const Variant &p_data) {
+	if (p_root == nullptr || p_data.get_type() != Variant::DICTIONARY) {
+		return nullptr;
+	}
+
+	const Dictionary data = p_data;
+	if (String(data.get("type", String())) != "tab" || String(data.get("tab_type", String())) != "tab_container_tab") {
+		return nullptr;
+	}
+
+	TabBar *from_bar = Object::cast_to<TabBar>(p_root->get_node_or_null(NodePath(String(data.get("from_path", String())))));
+	if (from_bar == nullptr) {
+		return nullptr;
+	}
+	return TabContainer::get_tab_bar_container(from_bar);
+}
+
+bool DocumentEditorContainer::_is_tab_drag_from_panes(const LocalVector<TabContainer *> &p_panes, const Node *p_root, const Variant &p_data) {
+	const TabContainer *from = _get_tab_drag_source(p_root, p_data);
+	if (from == nullptr) {
+		return false;
+	}
+	for (const TabContainer *pane : p_panes) {
+		if (pane == from) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool DocumentEditorContainer::_is_document_control(const Control *p_control) {
+	return Object::cast_to<ScriptEditorBase>(p_control) != nullptr || Object::cast_to<EditorHelp>(p_control) != nullptr;
+}
+
+void DocumentEditorContainer::_collect_document_controls(const LocalVector<TabContainer *> &p_panes, LocalVector<Control *> &r_editors, LocalVector<TabContainer *> &r_owners, LocalVector<int> &r_owner_indices) {
+	for (TabContainer *pane : p_panes) {
+		for (int i = 0; i < pane->get_tab_count(); i++) {
+			Control *editor = pane->get_tab_control(i);
+			if (!_is_document_control(editor)) {
+				continue;
+			}
+			r_editors.push_back(editor);
+			r_owners.push_back(pane);
+			r_owner_indices.push_back(i);
+		}
+	}
+}
+
 // Dragging a document tab into the highlighted area on the right of the editor
 // splits the view there, like dragging a tab to the side of a code editor.
 // Only the overlay covering that area is a drop target, so drops on the tabs
 // themselves keep using the built-in tab rearrangement.
 bool DocumentEditorContainer::_can_drop_split_tab(const Vector2 &p_at_position, const Variant &p_data) const {
-	if (!_can_add_pane() || p_data.get_type() != Variant::DICTIONARY) {
+	if (!_can_add_pane() || !is_visible_in_tree()) {
 		return false;
 	}
 
-	const Dictionary data = p_data;
-	return String(data.get("type", String())) == "tab" && String(data.get("tab_type", String())) == "tab_container_tab";
+	// Only a document tab of this editor's own panes may be split out: dock
+	// tabs and FindInFiles hits are tab-container tabs too, but they belong to
+	// another container and must neither be moved nor later closed here.
+	return _is_tab_drag_from_panes(panes, this, p_data);
 }
 
 // Called every frame of a drag: it keeps the hint and the inline preview in
@@ -2015,6 +2258,17 @@ bool DocumentEditorContainer::_can_drop_split_tab(const Vector2 &p_at_position, 
 void DocumentEditorContainer::_update_drag_feedback() {
 	Viewport *viewport = get_viewport();
 	if (viewport == nullptr) {
+		return;
+	}
+
+	if (!is_visible_in_tree()) {
+		// Hidden containers (the Shader editor's while its dock is hidden) get
+		// every drag notification as well. They must not react to a drag that
+		// is not theirs, let alone record a popout from it.
+		pending_popout_pane = ObjectID();
+		pending_popout_editor = ObjectID();
+		_hide_split_overlay();
+		_hide_code_preview();
 		return;
 	}
 
@@ -2053,14 +2307,24 @@ void DocumentEditorContainer::_update_drag_feedback() {
 	// the right or below depending on which half it is over.
 	if (type == "tab" && String(data.get("tab_type", String())) == "tab_container_tab") {
 		_hide_code_preview();
+
+		// The drag may come from a dock, the FindInFiles panel or the other
+		// DocumentEditorContainer: only tabs of this container's panes may be
+		// split out or opened in a window.
+		TabContainer *from = _get_tab_drag_source(this, data);
+		if (from == nullptr || _pane_index(from) < 0) {
+			pending_popout_pane = ObjectID();
+			pending_popout_editor = ObjectID();
+			_hide_split_overlay();
+			return;
+		}
+
 		TabContainer *pane = _pane_under_mouse();
 		if (pane == nullptr) {
 			// Dragged out of the panes: releasing it opens the document in a
 			// window of its own.
-			TabBar *from_bar = Object::cast_to<TabBar>(get_node_or_null(NodePath(String(data.get("from_path", String())))));
-			TabContainer *from = (from_bar != nullptr) ? TabContainer::get_tab_bar_container(from_bar) : nullptr;
 			const int from_index = data.get("tab_index", -1);
-			if (from != nullptr && from_index >= 0 && from_index < from->get_tab_count()) {
+			if (from_index >= 0 && from_index < from->get_tab_count()) {
 				pending_popout_pane = from->get_instance_id();
 				pending_popout_editor = from->get_tab_control(from_index)->get_instance_id();
 				_show_highlight_overlay(Rect2(get_global_rect().position, get_global_rect().size), TTRC("Release to open in a new window"));
@@ -2237,17 +2501,19 @@ void DocumentEditorContainer::_update_layout_presets_menu() {
 		layout_presets_menu->add_item(TTRC("No saved layouts"), -1);
 		layout_presets_menu->set_item_disabled(0, true);
 	} else {
-		const int base_id = 200000;
 		for (int i = 0; i < names.size(); i++) {
-			const int id = base_id + i;
+			const int id = LAYOUT_PRESET_ID_BASE + i;
 			layout_preset_ids.insert(id, names[i]);
 			layout_presets_menu->add_item(names[i], id);
 		}
 	}
 
 	layout_presets_menu->add_separator();
-	layout_presets_menu->add_check_item(TTRC("Apply Structure Only"), -2);
-	layout_presets_menu->set_item_checked(layout_presets_menu->get_item_index(-2), _get_structure_only_option());
+	// A positive id outside the preset segment: PopupMenu::activate_item()
+	// replaces negative ids with the item index, so a negative id here would
+	// make _layout_preset_selected() unable to ever match this item.
+	layout_presets_menu->add_check_item(TTRC("Apply Structure Only"), LAYOUT_STRUCTURE_ONLY_ID);
+	layout_presets_menu->set_item_checked(layout_presets_menu->get_item_index(LAYOUT_STRUCTURE_ONLY_ID), _get_structure_only_option());
 }
 
 void DocumentEditorContainer::_update_layout_save_ok() {
@@ -2395,12 +2661,20 @@ void DocumentEditorContainer::_on_layout_delete_selected(int p_index) {
 }
 
 void DocumentEditorContainer::_layout_preset_selected(int p_id) {
-	if (p_id == -2) {
+	if (p_id == LAYOUT_STRUCTURE_ONLY_ID) {
 		const bool enabled = !_get_structure_only_option();
 		if (EditorSettings::get_singleton()) {
 			EditorSettings::get_singleton()->set_project_metadata("script_editor_layouts", "_options/structure_only", enabled);
 		}
-		_update_layout_presets_menu();
+		// PopupMenu does not toggle checkable items on activation, and the
+		// submenu is only rebuilt when it pops up again, so apply the new
+		// state here to keep the checkmark in sync with the option.
+		if (layout_presets_menu != nullptr) {
+			const int index = layout_presets_menu->get_item_index(LAYOUT_STRUCTURE_ONLY_ID);
+			if (index != -1) {
+				layout_presets_menu->set_item_checked(index, enabled);
+			}
+		}
 		return;
 	}
 	const String *name = layout_preset_ids.getptr(p_id);
@@ -2880,8 +3154,8 @@ void DocumentEditorContainer::_drop_split_tab(const Vector2 &p_at_position, cons
 	}
 
 	const Dictionary data = p_data;
-	TabBar *from_bar = Object::cast_to<TabBar>(get_node_or_null(NodePath(String(data.get("from_path", String())))));
-	TabContainer *from = (from_bar != nullptr) ? TabContainer::get_tab_bar_container(from_bar) : nullptr;
+	// _can_drop_split_tab() already proved the source is one of our panes.
+	TabContainer *from = _get_tab_drag_source(this, data);
 	if (from == nullptr) {
 		return;
 	}
@@ -3064,7 +3338,14 @@ void DocumentEditorContainer::_close_tab(TabContainer *p_pane, int p_idx, bool p
 	if (TextEditorBase *current = Object::cast_to<TextEditorBase>(tselected)) {
 		_save_editor_state(current);
 	}
-	memdelete(tselected);
+	// A control dragged in from elsewhere (dock tab, FindInFiles hit) is owned
+	// by its own container: detach it instead of deleting it.
+	Control *closing = Object::cast_to<Control>(tselected);
+	if (closing != nullptr && !_is_document_control(closing)) {
+		p_pane->remove_child(closing);
+	} else {
+		memdelete(tselected);
+	}
 
 	if (script_close_queue.is_empty()) {
 		if (idx >= p_pane->get_tab_count()) {
@@ -3245,7 +3526,7 @@ void DocumentEditorContainer::_ask_close_current_unsaved_tab(ScriptEditorBase *p
 void DocumentEditorContainer::_resave_scripts(const String &p_str) {
 	apply_scripts();
 
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (!seb) {
 			continue;
@@ -3274,8 +3555,9 @@ void DocumentEditorContainer::_resave_scripts(const String &p_str) {
 }
 
 void DocumentEditorContainer::_res_saved_callback(const Ref<Resource> &p_res) {
-	// The document may be open in any pane, and it is the same resource there.
-	for (Control *editor : _get_all_pane_editors()) {
+	// The document may be open in any pane or popped out, and it is the same
+	// resource there.
+	for (Control *editor : _get_all_documents()) {
 		if (ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(editor)) {
 			if (seb->get_edited_resource() == p_res) {
 				seb->tag_saved_version();
@@ -3301,7 +3583,7 @@ void DocumentEditorContainer::_scene_saved_callback(const String &p_path) {
 }
 
 void DocumentEditorContainer::_mark_built_in_scripts_as_saved(const String &p_parent_path) {
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (!seb) {
 			continue;
@@ -3366,7 +3648,7 @@ bool DocumentEditorContainer::_test_script_times_on_disk(Ref<Resource> p_for_scr
 	bool need_reload = false;
 	bool use_autoreload = EDITOR_GET("text_editor/behavior/files/auto_reload_scripts_on_external_change");
 
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (!seb) {
 			continue;
@@ -3970,8 +4252,8 @@ bool DocumentEditorContainer::_has_docs_tab() const {
 }
 
 bool DocumentEditorContainer::_has_script_tab() const {
-	// Saving everything covers the documents of every pane.
-	for (Control *editor : _get_all_pane_editors()) {
+	// Saving everything covers the documents of every pane and the popout windows.
+	for (Control *editor : _get_all_documents()) {
 		if (Object::cast_to<ScriptEditorBase>(editor)) {
 			return true;
 		}
@@ -3983,8 +4265,11 @@ void DocumentEditorContainer::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_DRAG_BEGIN: {
 			// Processing stays on for the whole drag so the hint and the inline
-			// preview follow wherever the drag goes.
-			set_process(true);
+			// preview follow wherever the drag goes. Hidden containers receive
+			// the notification too, but only a visible one may follow a drag.
+			if (is_visible_in_tree()) {
+				set_process(true);
+			}
 		} break;
 
 		case NOTIFICATION_DRAG_END: {
@@ -4173,9 +4458,19 @@ void DocumentEditorContainer::_close_builtin_scripts_from_scene(const String &p_
 }
 
 void DocumentEditorContainer::_toggle_files_pressed(bool p_pressed) {
-	ERR_FAIL_NULL(list_split);
-	list_split->set_visible(p_pressed);
-	EditorSettings::get_singleton()->set_project_metadata("show_files_panel", config_section, list_split->is_visible());
+	EditorSettings::get_singleton()->set_project_metadata("show_files_panel", config_section, p_pressed);
+	// A shader or help document has nothing for the sidebar (the outline panel
+	// is hidden for it), so an empty column is not shown even when the user
+	// asked for the panel: the request is kept for the scripts that have one.
+	update_sidebar_visibility(document_outline != nullptr && document_outline->is_visible());
+}
+
+void DocumentEditorContainer::update_sidebar_visibility(bool p_has_content) {
+	if (list_split == nullptr) {
+		return;
+	}
+	const bool requested = EditorSettings::get_singleton()->get_project_metadata("show_files_panel", config_section, true);
+	list_split->set_visible(requested && p_has_content);
 }
 
 void DocumentEditorContainer::edited_scene_changed() {
@@ -4196,7 +4491,7 @@ Vector<String> DocumentEditorContainer::_get_breakpoints() {
 
 void DocumentEditorContainer::get_breakpoints(List<String> *p_breakpoints) {
 	HashSet<String> loaded_scripts;
-	for (Control *editor : _get_all_pane_editors()) {
+	for (Control *editor : _get_all_documents()) {
 		CodeEditorBase *ceb = Object::cast_to<CodeEditorBase>(editor);
 		if (!ceb) {
 			continue;
@@ -4651,27 +4946,13 @@ void DocumentEditorContainer::focus_active_editor() {
 }
 
 PackedStringArray DocumentEditorContainer::get_unsaved_scripts() const {
-	PackedStringArray unsaved_list;
-
-	for (Control *pane_editor : _get_all_pane_editors()) {
-		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
-		if (seb && seb->is_unsaved()) {
-			unsaved_list.append(seb->get_document_name());
-		}
-	}
-	return unsaved_list;
+	// Quit prompts, Save All and external editors all go through this: documents
+	// in popout windows have to be part of it, or their changes are lost silently.
+	return _collect_unsaved_scripts(panes, popout_editors);
 }
 
 PackedStringArray DocumentEditorContainer::get_unsaved_files() const {
-	PackedStringArray unsaved_list;
-
-	for (Control *pane_editor : _get_all_pane_editors()) {
-		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
-		if (seb && seb->is_unsaved()) {
-			unsaved_list.append(seb->get_edited_resource()->get_path());
-		}
-	}
-	return unsaved_list;
+	return _collect_unsaved_files(panes, popout_editors);
 }
 
 void DocumentEditorContainer::save_current_script() {
@@ -4706,7 +4987,7 @@ void DocumentEditorContainer::save_current_script() {
 void DocumentEditorContainer::save_all_scripts() {
 	HashSet<String> scenes_to_save;
 
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (!seb) {
 			continue;
@@ -4759,15 +5040,17 @@ void DocumentEditorContainer::save_all_scripts() {
 }
 
 void DocumentEditorContainer::update_script_times() {
-	for (int i = 0; i < tab_container->get_tab_count(); i++) {
-		if (ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(tab_container->get_tab_control(i))) {
+	// Every open document, popout windows included: a document whose timestamp
+	// was not refreshed here looks modified on disk right after its own save.
+	for (Control *document : _get_all_documents()) {
+		if (ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(document)) {
 			seb->edited_file_data.last_modified_time = FileAccess::get_modified_time(seb->edited_file_data.path);
 		}
 	}
 }
 
 void DocumentEditorContainer::apply_scripts() const {
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (!seb) {
 			continue;
@@ -4790,7 +5073,7 @@ void DocumentEditorContainer::reload_scripts(bool p_refresh_only) {
 }
 
 void DocumentEditorContainer::_reload_scripts(bool p_refresh_only) {
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (!seb) {
 			continue;
@@ -5066,8 +5349,8 @@ void DocumentEditorContainer::_apply_editor_settings() {
 
 	ScriptServer::set_reload_scripts_on_save(EDITOR_GET("text_editor/behavior/files/auto_reload_and_parse_scripts_on_save"));
 
-	// Settings apply to the editors of every pane, not only the primary one.
-	for (Control *editor : _get_all_pane_editors()) {
+	// Settings apply to every open document, not only the primary pane's.
+	for (Control *editor : _get_all_documents()) {
 		if (TextEditorBase *teb = Object::cast_to<TextEditorBase>(editor)) {
 			teb->update_settings();
 		}
@@ -5080,16 +5363,13 @@ void DocumentEditorContainer::_update_filenames() {
 	}
 
 	// Names are disambiguated across every open document, in every pane.
+	// Only the documents this container owns are collected: a control that
+	// reached a pane from elsewhere (dock tab, FindInFiles hit) has no name
+	// here, and keeping it in these lists would shift every title after it.
 	LocalVector<Control *> editors;
 	LocalVector<TabContainer *> owners;
 	LocalVector<int> owner_indices;
-	for (TabContainer *pane : panes) {
-		for (int i = 0; i < pane->get_tab_count(); i++) {
-			editors.push_back(pane->get_tab_control(i));
-			owners.push_back(pane);
-			owner_indices.push_back(i);
-		}
-	}
+	_collect_document_controls(panes, editors, owners, owner_indices);
 
 	const int num_open_editors = (int)editors.size();
 	PackedStringArray disambiguated_names;
@@ -5159,7 +5439,7 @@ void DocumentEditorContainer::_files_moved(const String &p_old_file, const Strin
 		return;
 	}
 
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (seb && seb->edited_file_data.path == p_old_file) {
 			seb->edited_file_data.path = p_new_file;
@@ -5572,8 +5852,120 @@ void DocumentEditorContainer::_restore_split_offsets(const Ref<ConfigFile> &p_la
 	}
 }
 
+// Finds the document of a saved layout entry: a script or text document by its
+// resource path, or a help page by the class it shows.
+static Control *_find_pane_document(const LocalVector<TabContainer *> &p_panes, const String &p_path, const String &p_help_class) {
+	for (TabContainer *pane : p_panes) {
+		for (int i = 0; i < pane->get_tab_count(); i++) {
+			Control *editor = pane->get_tab_control(i);
+			if (!p_path.is_empty()) {
+				ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(editor);
+				if (seb != nullptr) {
+					Ref<Resource> res = seb->get_edited_resource();
+					if (res.is_valid() && res->get_path() == p_path) {
+						return editor;
+					}
+				}
+			} else if (!p_help_class.is_empty()) {
+				EditorHelp *eh = Object::cast_to<EditorHelp>(editor);
+				if (eh != nullptr && eh->get_class() == p_help_class) {
+					return editor;
+				}
+			}
+		}
+	}
+	return nullptr;
+}
+
+// Reopens the documents of a saved window layout that were in popout windows and
+// pops them out again, restoring their window rectangles when they still fit.
+void DocumentEditorContainer::_restore_popout_windows(const Ref<ConfigFile> &p_layout) {
+	if (!p_layout->has_section_key(config_section, "script_popouts")) {
+		return;
+	}
+
+	const Array popouts = p_layout->get_value(config_section, "script_popouts");
+	if (popouts.is_empty()) {
+		return;
+	}
+
+	// The documents are opened first and popped out right after, which is simpler
+	// than teaching the pane restore about windows: a document that is already
+	// in a pane would be moved instead of opened twice. Empty-pane checks stay
+	// off for the duration, since popping a document out can leave the pane it
+	// landed in empty for the moment.
+	const bool was_restoring = restoring_layout;
+	restoring_layout = true;
+	suppress_empty_pane_checks++;
+
+	const List<String> extensions = _get_recognized_extensions();
+
+	for (const Variant &v : popouts) {
+		if (v.get_type() != Variant::DICTIONARY) {
+			continue;
+		}
+		const Dictionary info = v;
+		const String path = info.get("path", String());
+		const String help_class = info.get("help", String());
+
+		Control *editor = nullptr;
+		if (!path.is_empty()) {
+			if (!path.is_resource_file() && !EditorNode::get_singleton()->is_scene_open(path.get_slice("::", 0))) {
+				continue; // A built-in document of a scene that is not open.
+			}
+			// Opened exactly like a pane leaf opens its documents.
+			bool is_script = ResourceCache::get_ref(path).is_valid();
+			if (!is_script && path.is_resource_file()) {
+				is_script = extensions.find(path.get_extension());
+			}
+			if (is_script) {
+				Ref<Resource> resource = ResourceLoader::load(path);
+				if (resource.is_valid()) {
+					edit(resource, false);
+				}
+			} else {
+				Error error = OK;
+				Ref<TextFile> text_file = _load_text_file(path, &error);
+				if (text_file.is_valid()) {
+					edit(text_file, false);
+				}
+			}
+			editor = _find_pane_document(panes, path, String());
+		} else if (!help_class.is_empty()) {
+			_help_class_open(help_class);
+			editor = _find_pane_document(panes, String(), help_class);
+		}
+
+		if (editor == nullptr) {
+			continue;
+		}
+		TabContainer *pane = _pane_of(editor);
+		if (pane == nullptr) {
+			continue;
+		}
+		const int index = pane->get_tab_idx_from_control(editor);
+		if (index < 0) {
+			continue;
+		}
+
+		_popout_editor(pane, index);
+
+		Window *popout_window = Object::cast_to<Window>(editor->get_parent());
+		if (popout_window != nullptr) {
+			const Rect2i rect = info.get("rect", Rect2i());
+			if (rect.size.x >= 200 && rect.size.y >= 150) {
+				popout_window->set_position(rect.position);
+				popout_window->set_size(rect.size);
+			}
+		}
+	}
+
+	suppress_empty_pane_checks--;
+	restoring_layout = was_restoring;
+}
+
 void DocumentEditorContainer::set_window_layout(Ref<ConfigFile> p_layout) {
-	if (!p_layout->has_section_key(config_section, "open_scripts") && !p_layout->has_section_key(config_section, "open_help")) {
+	if (!p_layout->has_section_key(config_section, "open_scripts") && !p_layout->has_section_key(config_section, "open_help") && !p_layout->has_section_key(config_section, "script_popouts")) {
 		return;
 	}
 
@@ -5588,6 +5980,7 @@ void DocumentEditorContainer::set_window_layout(Ref<ConfigFile> p_layout) {
 			ScriptEditorNavigationMarker::get_singleton()->init_end();
 			restoring_layout = false;
 			_restore_split_offsets(p_layout);
+			_restore_popout_windows(p_layout);
 			_update_filenames();
 			document_list->update_list();
 			// Restoring the pane layout skips the usual edit()/tab_selected selection path (both early-out
@@ -5706,6 +6099,8 @@ void DocumentEditorContainer::set_window_layout(Ref<ConfigFile> p_layout) {
 
 	restoring_layout = false;
 
+	_restore_popout_windows(p_layout);
+
 	_update_filenames();
 	sort_document_editors();
 	ScriptEditorNavigationMarker::get_singleton()->init_end();
@@ -5817,6 +6212,9 @@ void DocumentEditorContainer::get_window_layout(Ref<ConfigFile> p_layout) {
 	}
 
 	p_layout->set_value(config_section, "script_panes", _serialize_pane_layout(editor_split));
+	// Documents in popout windows are not in the pane tree, so they are saved in
+	// their own section and reopened as windows by _restore_popout_windows().
+	p_layout->set_value(config_section, "script_popouts", _serialize_popout_documents(popout_editors));
 	p_layout->set_value(config_section, "open_scripts", scripts);
 	p_layout->set_value(config_section, "selected_script", selected_script);
 	p_layout->set_value(config_section, "open_help", helps);
@@ -6040,7 +6438,7 @@ void DocumentEditorContainer::_roll_back_to_pre_tab() {
 Vector<Ref<Script>> DocumentEditorContainer::get_open_scripts() const {
 	Vector<Ref<Script>> out_scripts = Vector<Ref<Script>>();
 
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (!seb) {
 			continue;
@@ -6056,7 +6454,7 @@ Vector<Ref<Script>> DocumentEditorContainer::get_open_scripts() const {
 }
 
 ScriptEditorBase *DocumentEditorContainer::get_resource_editor(const Ref<Resource> &p_res) const {
-	for (Control *pane_editor : _get_all_pane_editors()) {
+	for (Control *pane_editor : _get_all_documents()) {
 		ScriptEditorBase *seb = Object::cast_to<ScriptEditorBase>(pane_editor);
 		if (seb && seb->get_edited_resource() == p_res) {
 			return seb;
@@ -6213,6 +6611,11 @@ DocumentEditorContainer::DocumentEditorContainer(bool p_is_main_editor, const St
 	is_main_editor = p_is_main_editor;
 	config_section = p_config_section;
 	cache_path = p_cache_path;
+
+	// Every container gets a rearrange group of its own: documents may only be
+	// rearranged between this editor's panes, never into another editor's
+	// panes or into a dock (see _setup_pane).
+	panes_rearrange_group = _allocate_panes_rearrange_group();
 
 	script_editor_cache.instantiate();
 	script_editor_cache->load(EditorPaths::get_singleton()->get_project_settings_dir().path_join(cache_path));

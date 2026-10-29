@@ -228,7 +228,8 @@ public:
 	virtual bool is_text() = 0;
 
 	virtual Token scan() = 0;
-	// Peeks ahead without consuming tokens. Only text tokenizers support this.
+	// Peeks ahead without consuming tokens or changing the tokenizer state.
+	// Offset 0 returns the token that the next scan() call would return.
 	virtual Token peek(int p_offset = 0) { return Token(); }
 
 	virtual ~GDScriptTokenizer() {}

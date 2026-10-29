@@ -76,19 +76,36 @@ String ResourceFormatLoaderGDScript::get_resource_type(const String &p_path) con
 }
 
 void ResourceFormatLoaderGDScript::get_dependencies(const String &p_path, List<String> *p_dependencies, bool p_add_types) {
-	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
-	ERR_FAIL_COND_MSG(file.is_null(), "Cannot open file '" + p_path + "'.");
-
-	String source = file->get_as_utf8_string();
-	if (source.is_empty()) {
-		return;
-	}
-
 	GDScriptParser parser;
-	if (OK != parser.parse(source, p_path, false)) {
-		return;
+
+	if (p_path.get_extension().to_lower() == "gdc") {
+		// Exported scripts are binary tokens (ResourceLoader remaps .gd to .gdc).
+		Error err = OK;
+		Vector<uint8_t> buffer = FileAccess::get_file_as_bytes(p_path, &err);
+		if (err != OK || buffer.is_empty()) {
+			return;
+		}
+		if (OK != parser.parse_binary(buffer, p_path)) {
+			return;
+		}
+	} else {
+		Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
+		ERR_FAIL_COND_MSG(file.is_null(), "Cannot open file '" + p_path + "'.");
+
+		String source = file->get_as_utf8_string();
+		if (source.is_empty()) {
+			return;
+		}
+
+		if (OK != parser.parse(source, p_path, false)) {
+			return;
+		}
 	}
 
+	// The parser reports the scripts declaring the traits this script uses, so an
+	// export packs them and the loader can parse them before analyzing this script
+	// (see GDScriptCache::raise_status()). Without this, a "uses" statement would
+	// not be a resource dependency at all.
 	for (const String &E : parser.get_dependencies()) {
 		p_dependencies->push_back(E);
 	}
