@@ -1,0 +1,2 @@
+GDTEST_ANALYZER_ERROR
+>> ERROR at line 9: Cannot get return value of call to "bump()" because it returns "void".

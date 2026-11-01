@@ -3063,6 +3063,15 @@ GDScriptParser::Node *GDScriptParser::parse_statement() {
 					case Node::CALL:
 						// Fine.
 						break;
+					case Node::SAFE_NAVIGATION: {
+						// `base?.method()` is still a call statement and may have side
+						// effects; only warn when the chain does not end in a call
+						// (e.g. a bare property read).
+						const SafeNavigationNode *safe = static_cast<const SafeNavigationNode *>(expression);
+						if (safe->chain == nullptr || safe->chain->type != Node::CALL) {
+							push_warning(expression, GDScriptWarning::STANDALONE_EXPRESSION);
+						}
+					} break;
 					case Node::PRELOAD:
 						// `preload` is a function-like keyword.
 						push_warning(expression, GDScriptWarning::RETURN_VALUE_DISCARDED, "preload");

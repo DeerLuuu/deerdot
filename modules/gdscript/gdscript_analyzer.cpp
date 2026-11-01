@@ -3337,7 +3337,11 @@ void GDScriptAnalyzer::reduce_expression(GDScriptParser::ExpressionNode *p_expre
 				chain_base->is_constant = safe->base->is_constant;
 				chain_base->reduced_value = safe->base->reduced_value;
 			}
-			reduce_expression(safe->chain);
+			// The chain is reduced as a statement root when the safe navigation is
+			// an expression statement (e.g. `node?.queue_free()`): then the chain's
+			// void return is allowed and its value is discarded. Used as a value,
+			// a void chain still reports the usual error.
+			reduce_expression(safe->chain, p_is_root);
 			safe->type_constraint = safe->chain->type_constraint;
 			safe->type_constraint.is_nullable = true;
 			safe->is_constant = safe->chain->is_constant;

@@ -828,6 +828,67 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 		// Indexing operator.
 		case GDScriptParser::Node::SAFE_NAVIGATION: {
 			const GDScriptParser::SafeNavigationNode *safe = static_cast<const GDScriptParser::SafeNavigationNode *>(p_expression);
+
+			// `base?.void_call()` as an expression statement has no value to store,
+			// so the ternary opcodes (which need a result target) do not fit: guard the
+			// chain with `if` and compile the chain as a statement instead.
+			if (p_root && safe->type_constraint.kind == GDScriptParser::DataType::BUILTIN && safe->type_constraint.builtin_type == Variant::NIL) {
+				GDScriptParser::ExpressionNode *chain_base = safe->chain;
+				while (chain_base != nullptr && chain_base->type != GDScriptParser::Node::PLACEHOLDER) {
+					switch (chain_base->type) {
+						case GDScriptParser::Node::SUBSCRIPT:
+							chain_base = static_cast<GDScriptParser::SubscriptNode *>(chain_base)->base;
+							break;
+						case GDScriptParser::Node::CALL:
+							chain_base = static_cast<GDScriptParser::CallNode *>(chain_base)->callee;
+							break;
+						case GDScriptParser::Node::SAFE_NAVIGATION:
+							chain_base = static_cast<GDScriptParser::SafeNavigationNode *>(chain_base)->base;
+							break;
+						default:
+							chain_base = nullptr;
+							break;
+					}
+				}
+				if (chain_base == nullptr) {
+					_set_error("Internal error: safe navigation chain has no placeholder.", safe);
+					r_error = ERR_COMPILATION_FAILED;
+					return GDScriptCodeGenerator::Address();
+				}
+				const GDScriptParser::PlaceholderNode *placeholder = static_cast<const GDScriptParser::PlaceholderNode *>(chain_base);
+
+				GDScriptCodeGenerator::Address base = _parse_expression(codegen, r_error, safe->base);
+				if (r_error) {
+					return GDScriptCodeGenerator::Address();
+				}
+				GDScriptDataType base_type = _gdtype_from_datatype(safe->base->type_constraint, codegen.script);
+				GDScriptCodeGenerator::Address base_local = codegen.add_local(StringName("@safe_nav_" + itos(_safe_navigation_local_counter++)), base_type);
+				gen->write_assign(base_local, base);
+				if (base.mode == GDScriptCodeGenerator::Address::TEMPORARY) {
+					gen->pop_temporary();
+				}
+
+				GDScriptDataType condition_type;
+				condition_type.kind = GDScriptDataType::BUILTIN;
+				condition_type.builtin_type = Variant::BOOL;
+				GDScriptCodeGenerator::Address condition = codegen.add_temporary(condition_type);
+				GDScriptCodeGenerator::Address null_address = codegen.add_constant(Variant());
+				gen->write_binary_operator(condition, Variant::OP_NOT_EQUAL, base_local, null_address);
+				gen->write_if(condition);
+				if (condition.mode == GDScriptCodeGenerator::Address::TEMPORARY) {
+					gen->pop_temporary();
+				}
+
+				_safe_navigation_placeholders[placeholder] = base_local;
+				_parse_expression(codegen, r_error, safe->chain, true);
+				_safe_navigation_placeholders.erase(placeholder);
+				if (r_error) {
+					return GDScriptCodeGenerator::Address();
+				}
+				gen->write_endif();
+				return GDScriptCodeGenerator::Address(GDScriptCodeGenerator::Address::NIL);
+			}
+
 			// Reuse the ternary opcodes: result starts as null, the base is evaluated once into a local and
 			// the chain runs only when that local is not null.
 			GDScriptCodeGenerator::Address result = codegen.add_temporary(_gdtype_from_datatype(safe->type_constraint, codegen.script));
