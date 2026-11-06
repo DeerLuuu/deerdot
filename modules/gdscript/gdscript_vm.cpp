@@ -2390,7 +2390,9 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 					// Should never happen: the bytecode generator refuses to write
 					// a null validated method. Fail with a script error instead of
 					// dereferencing a null function pointer.
+#ifdef DEBUG_ENABLED
 					err_text = "Internal error: null built-in method in validated call.";
+#endif // DEBUG_ENABLED
 					OPCODE_BREAK;
 				}
 				Variant **argptrs = instruction_args;

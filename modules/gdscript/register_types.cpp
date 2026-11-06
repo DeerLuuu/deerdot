@@ -139,6 +139,7 @@ static void _editor_init() {
 
 #endif // TOOLS_ENABLED
 
+#ifdef TOOLS_ENABLED
 static void _init_trait_scan() {
 	// Runs while the editor is starting, when the filesystem exists and the
 	// project can be read for the traits its scripts declare.
@@ -154,6 +155,7 @@ static void _init_trait_scan() {
 	// An initial pass, since the first `filesystem_changed` may be a while away.
 	gdscript_scan_project_traits();
 }
+#endif // TOOLS_ENABLED
 
 void initialize_gdscript_module(ModuleInitializationLevel p_level) {
 	if (p_level == MODULE_INITIALIZATION_LEVEL_SERVERS) {

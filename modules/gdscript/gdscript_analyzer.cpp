@@ -864,7 +864,9 @@ Error GDScriptAnalyzer::resolve_class_uses(GDScriptParser::ClassNode *p_class, c
 					base = base->base_type.class_type;
 				}
 				if (inherited) {
+#ifdef DEBUG_ENABLED
 					parser->push_warning(uses, GDScriptWarning::SHADOWED_TRAIT_MEMBER, member_name, uses->fqtn);
+#endif // DEBUG_ENABLED
 					continue;
 				}
 			}
@@ -3305,9 +3307,11 @@ void GDScriptAnalyzer::reduce_expression(GDScriptParser::ExpressionNode *p_expre
 		case GDScriptParser::Node::SAFE_NAVIGATION: {
 			GDScriptParser::SafeNavigationNode *safe = static_cast<GDScriptParser::SafeNavigationNode *>(p_expression);
 			reduce_expression(safe->base);
+#ifdef DEBUG_ENABLED
 			if (safe->base->type_constraint.kind == GDScriptParser::DataType::BUILTIN && safe->base->type_constraint.builtin_type != Variant::NIL && safe->base->type_constraint.builtin_type != Variant::VARIANT_MAX) {
 				parser->push_warning(safe->start_line, safe->start_column, safe->end_line, safe->end_column, GDScriptWarning::UNNECESSARY_SAFE_NAVIGATION);
 			}
+#endif // DEBUG_ENABLED
 			// Bind this safe navigation's own placeholder to the base type before reducing the chain.
 			GDScriptParser::ExpressionNode *chain_base = safe->chain;
 			while (chain_base != nullptr && chain_base->type != GDScriptParser::Node::PLACEHOLDER) {
@@ -3851,11 +3855,13 @@ void GDScriptAnalyzer::reduce_binary_op(GDScriptParser::BinaryOpNode *p_binary_o
 		}
 		result.type_source = (left_type.is_hard_type() && right_type.is_hard_type()) ? GDScriptParser::DataType::ANNOTATED_INFERRED : GDScriptParser::DataType::INFERRED;
 
+#ifdef DEBUG_ENABLED
 		if (left_is_null || right_is_null) {
 			parser->push_warning(p_binary_op, GDScriptWarning::REDUNDANT_NULL_COALESCING);
 		} else if (!left_type.is_nullable && left_type.kind == GDScriptParser::DataType::BUILTIN && left_type.builtin_type != Variant::NIL) {
 			parser->push_warning(p_binary_op, GDScriptWarning::UNNECESSARY_NULL_COALESCING);
 		}
+#endif // DEBUG_ENABLED
 
 		p_binary_op->type_constraint = result;
 		return;
@@ -5737,11 +5743,13 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 		reduce_expression(p_subscript->base);
 	}
 
+#ifdef DEBUG_ENABLED
 	if (p_subscript->base->type_constraint.is_nullable &&
 			p_subscript->base->type != GDScriptParser::Node::PLACEHOLDER &&
 			p_subscript->base->type != GDScriptParser::Node::SAFE_NAVIGATION) {
 		parser->push_warning(p_subscript, GDScriptWarning::NULLABLE_DEREFERENCE);
 	}
+#endif // DEBUG_ENABLED
 
 	GDScriptParser::DataType result_type;
 
